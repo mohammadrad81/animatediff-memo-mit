@@ -2,13 +2,13 @@
 on a dataset in which some videos are duplicated, so that the model memorizes them, the more copies the more strongly. See section 10 of README.md.
 
 The dataset has two kinds of samples, all with different videos, different captions and different links:
-  background   20000 random WebVid-10M videos (--background), one copy each: they keep the training distribution
+  background   23000 random WebVid-10M videos (--background), one copy each: they keep the training distribution
   memorized    200 more videos (--memorized), 4 of them (--per-level) with 2 copies, 4 with 3, 4 with 4, ...
 
 Steps:
   python finetune.py select --candidates 25000                    draw the random candidates
   python webvid.py download --ids-from <candidates> --per-caption 0   download them
-  python finetune.py build --background 20000 --memorized 200     keep the readable ones, assign the copies
+  python finetune.py build --background 23000 --memorized 200     keep the readable ones, assign the copies
   accelerate launch ... finetune.py train                         fine-tune the UNet
 """
 import argparse
@@ -357,7 +357,7 @@ def main():
     s.add_argument("--seed", type=int, default=0)
 
     b = sub.add_parser("build", help="keep the candidates that can be read and assign the number of copies")
-    b.add_argument("--background", type=int, default=20000, help="samples with one copy, to keep the distribution")
+    b.add_argument("--background", type=int, default=23000, help="samples with one copy, to keep the distribution")
     b.add_argument("--memorized", type=int, default=200, help="samples to memorize")
     b.add_argument("--per-level", type=int, default=4, help="samples for each number of copies")
     b.add_argument("--workers", type=int, default=16, help="processes checking the videos")

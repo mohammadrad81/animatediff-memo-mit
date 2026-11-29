@@ -6,7 +6,7 @@ Steps:
   python quality_eval.py check-viclip     once: ViCLIP must reproduce the result of its official demo
   python quality_eval.py reference        real clips: the FVD reference, and the scores of the real training clips
   python quality_eval.py metrics --experiments normal,guard,soften,clip,noise,sail
-  python quality_eval.py --out outputs/finetune_eval_original512 metrics   (the original model at 512x512, optional)
+  python quality_eval.py --out outputs/finetune_eval_original metrics   (the original model, optional)
   python quality_eval.py summary          table and figures of all of them, in outputs/finetune_quality
 
 FVD (Unterthiner et al., 2018): the Frechet distance between the I3D features of the generated videos and of real

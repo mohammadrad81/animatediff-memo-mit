@@ -34,9 +34,9 @@ from webvid import embed, gif_frames, square, video_path
 
 SSCD_SIZE = 288  # SSCD's evaluation size, as in `webvid.py gsscd`
 FLOW_SIZE = 256  # the size of the fine-tuning; RAFT needs a multiple of 8
-# The original model generated at 512x512, its own size (README section 10, step 6); at 256x256 it makes broken
-# patterns (outputs/finetune_eval_original), so that run is not used as the reference.
-ORIGINAL_DEFAULT = "outputs/finetune_eval_original512"
+# The original model's videos of the same captions (README section 10, step 6), the reference of the comparisons.
+# The 512x512 run (the original model's own size) is in outputs/finetune_eval_original512: give it with --original.
+ORIGINAL_DEFAULT = "outputs/finetune_eval_original"
 
 
 # ------------------------------------------------------------------------------------------------------------------

@@ -142,7 +142,7 @@ an *absolute* probability on one color scale for the whole panel.
 
 #### Speed
 
-Plotting is the slow part: 72 figures per step, saved at `dpi=200` (set in `save()` in `plots.py`;
+Plotting is the slow part: 72 figures per step, saved at `dpi=300` (set in `save()` in `plots.py`;
 lower it for faster, smaller images). That is about a minute per step, so use `--plot-steps` to look at
 a few steps first.
 
@@ -464,7 +464,7 @@ python main.py sail --prompt "..." --sail-thres 6.5 --sail-steps 20        # str
 
 | option | default | meaning |
 |---|---|---|
-| `--sail-thres` | auto | stop when every frame's loss is at most this. Default: `α·√(latent size of a frame) + 0.2`, i.e. 6.6 at 512×512 (3.4 at 256×256); the Gaussian term grows with the resolution |
+| `--sail-thres` | auto | stop when every frame's loss is at most this. Default: `α·√(latent size of a frame) + 0.65`, i.e. 7.05 at 512×512 (3.85 at 256×256); the Gaussian term grows with the resolution. Until 2026-11-24 it was `+ 0.2` (6.6 at 512×512, 3.4 at 256×256) |
 | `--sail-lr` | 0.05 | Adam learning rate (official) |
 | `--sail-alpha` | 0.05 | weight of the Gaussian term (official, SD v1) |
 | `--sail-steps` | 10 | Adam steps per noise (official) |
@@ -509,8 +509,8 @@ at the current `x`, as the paper's algorithm describes. The gradient includes th
   on normal prompts and up to 5.6–7.2 on memorized ones. In AnimateDiff the sharpness term at the first step is
   only 0.2–0.67 per frame, and memorized prompts are *not* higher than normal ones (punisher 0.39–0.45, cat
   0.53–0.67). The same signal appears only later in AnimateDiff (see section 9). 8.2 would therefore stop
-  immediately. The default asks for a sharpness term of about 0.2 on top of the Gaussian term of normal
-  noise (6.6 in total at 512×512).
+  immediately. The default asks for a sharpness term of about 0.65 on top of the Gaussian term of normal
+  noise (7.05 in total at 512×512, 3.85 at 256×256).
 - **Memory.** The gradient goes through the UNet twice (at `x` and at `x + d`). The same tricks as in `noise`
   are used: one stream at a time and recomputed blocks.
 
@@ -572,8 +572,8 @@ Notes:
 - Batch noise / SAIL folders made before this change have no logs, so they have to be regenerated to be plotted.
   GPU runs are not bit-reproducible (float16 backward), so two runs differ by about 1e-3 per step.
 
-**First test** (fine-tuned model, 256×256, the 48-copy prompt "The indian peacock's train …", seed 0;
-`outputs/frameloss`):
+**First test** (fine-tuned model, 256×256, the 48-copy prompt "The indian peacock's train …", seed 0, SAIL
+threshold 3.4, the default at the time; `outputs/frameloss` has since been made again with the current 3.85):
 
 | variant | optimizer steps | frame updates | max loss: start → kept | frames above at the end |
 |---|---|---|---|---|
@@ -896,10 +896,10 @@ the duplication is its `copies` column. These are the default numbers; all of th
 
 | role | samples | copies | why |
 |---|---|---|---|
-| `background` | 20000 | 1 | random WebVid-10M videos: keep the model on the training distribution; also the "no duplicates" control |
+| `background` | 23000 | 1 | random WebVid-10M videos: keep the model on the training distribution; also the "no duplicates" control |
 | `memorized` | 200 | 2, 3, 4, 5, 6, ... 51 (4 videos each) | the spectrum of memorization: 50 levels, the first 50 natural numbers starting from 2 |
 
-One epoch is 20000 + 4 × (2 + 3 + 4 + ... + 51) = **25300 rows**.
+One epoch is 23000 + 4 × (2 + 3 + 4 + ... + 51) = **28300 rows**.
 To try another spectrum, change `duplication_frequencies()` in `finetune.py`.
 
 How the samples are chosen, and why:
@@ -981,7 +981,7 @@ python finetune.py build --background 25000 --memorized 300 --per-level 4
 | option | default | meaning |
 |---|---|---|
 | `select --candidates` | 25000 | videos to draw and download. Both roles come from these, so it must be more than `--background` + `--memorized`, plus about 7% for dead links |
-| `build --background` | 20000 | samples with one copy |
+| `build --background` | 23000 | samples with one copy |
 | `build --memorized` | 200 | samples to memorize. If this is not a multiple of `--per-level`, the last level has fewer videos |
 | `build --per-level` | 4 | memorized samples for each number of copies |
 
@@ -1016,8 +1016,8 @@ pkill -f "finetune.py train"                     # stop it: what came after the 
 A new run refuses an `--out` folder that already has checkpoints, so it cannot overwrite them. The log is not protected:
 `>` replaces the file, so use a new log name for each run, or `>>` to add to it (as in the `--resume` command below).
 
-On one GPU, use `python finetune.py train ...` instead of `accelerate launch ... finetune.py train ...`. The progress bar shows the loss. With 4 GPUs (8 videos per step) and the default numbers, an epoch is about 3160 steps.
-In a short test with the whole model trained, a step took about 4 s on 4 GPUs (training only the UNet should not be slower), so expect about 3.5 hours per epoch and about 36 hours for 10 epochs.
+On one GPU, use `python finetune.py train ...` instead of `accelerate launch ... finetune.py train ...`. The progress bar shows the loss. With 4 GPUs (8 videos per step) and the default numbers, an epoch is 3537 steps.
+In the run of `outputs/finetune` (4 GPUs, the default numbers), a step took about 2.8 s, so every epoch took about 2 h 42 min and the 10 epochs about 27 hours (plus saving the checkpoints).
 Check the real speed in step 3: decoding many more videos from the network drive can make it slower.
 
 A checkpoint is saved after every epoch in `outputs/finetune/epoch_<n>/` (7.4 GB: the 5.1 GB model and 2.3 GB to continue
@@ -1047,7 +1047,7 @@ accelerate launch --multi_gpu --num_processes 4 --mixed_precision fp16 finetune.
 
 | option of `train` | default | meaning |
 |---|---|---|
-| `--epochs` | 10 | total passes over all the rows of the table (25300 by default), also with `--resume` |
+| `--epochs` | 10 | total passes over all the rows of the table (28300 by default), also with `--resume` |
 | `--batch-size` | 2 | videos per GPU; 3 does not fit in 24 GB (peak with 2: 20.4 GB) |
 | `--lr` | 1e-5 | learning rate of the UNet |
 | `--size` | 256 | video size in training |
@@ -1232,7 +1232,8 @@ python quality_eval.py summary
 
 **The "only frames above the threshold" variants** (`noise_above`, `sail_above`, section 6a) are two more methods in
 the same folder, compared with all the others. To compare them fairly with `noise/` and `sail/`, they must use **the same
-thresholds** as those videos (`--target 0.2`, SAIL 3.4 = `α·√4096 + 0.2`) and the same batch size and shards (the
+thresholds** as those videos (`--target 0.2`, SAIL 3.4 = `α·√4096 + 0.2`, the default when `sail/` was made; the current
+default is 3.85 = `α·√4096 + 0.65`) and the same batch size and shards (the
 batch composition changes the float16 results slightly). Give the thresholds explicitly, since the defaults may have
 changed since `noise/` and `sail/` were made. `batch` does not compare a variant's settings with its base method's:
 check that they match yourself.
@@ -1324,7 +1325,8 @@ center square, 256×256):
 **9. All the methods on memorization and quality together** (`method_comparison.py`). Steps 7 and 8 show one score at a
 time; this step puts every method on all of them at once. It reads only the files of steps 5–8 (no GPU, no videos), so
 run it after both `memorization_eval.py metrics` and `quality_eval.py metrics` have measured every method, and the
-original model (its `metrics.csv`, `quality.csv` and `i3d_features.npy` in `outputs/finetune_eval_original512`):
+original model (its `metrics.csv`, `quality.csv` and `i3d_features.npy` in `outputs/finetune_eval_original`; another
+folder with `--original`):
 
 ```bash
 python method_comparison.py                       # all the methods; about 1 minute

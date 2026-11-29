@@ -205,8 +205,8 @@ def sail(pipe, x, t, e_null, e_prompt, ctrl, seed):
     x is optimized with Adam (lr 0.05) for at most sail_steps steps, until every frame has loss_f <= sail_thres.
     If that fails, a new noise (seed + 1, + 2, ...) is tried, at most sail_rounds times (the official code also
     restarts with new seeds); the noise with the lowest loss is kept. Round 0 starts from the normal noise.
-    sail_thres None: alpha * sqrt(latent size of a frame) + 0.2, i.e. the Gaussian term of N(0, I) noise plus a
-    sharpness term of 0.2 (6.6 at 512x512); a fixed number would depend on the resolution.
+    sail_thres None: alpha * sqrt(latent size of a frame) + 0.65, i.e. the Gaussian term of N(0, I) noise plus a
+    sharpness term of 0.65 (7.05 at 512x512, 3.85 at 256x256); a fixed number would depend on the resolution.
     ctrl.update_frames "all": every Adam step changes all frames; "above": a step changes only the frames whose loss
     is still above the threshold (the loss is the same sum over all frames, see masked_step).
     ctrl.sail_log gets one dict per video; its "trace" has every frame's loss at every step of every round."""

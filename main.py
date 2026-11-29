@@ -91,7 +91,7 @@ def noise_controller(args, update_frames="all"):
 def sail_args(p):
     p.add_argument("--sail-thres", type=float, default=None,
                    help="stop when every frame has ||eps~(x + d)|| + alpha*||x|| <= this (default: alpha*sqrt(latent "
-                        "size per frame) + 0.2, i.e. 6.6 at 512x512; paper: 8.2 for SD images, see README)")
+                        "size per frame) + 0.65, i.e. 7.05 at 512x512, 3.85 at 256x256; paper: 8.2 for SD images, see README)")
     p.add_argument("--sail-lr", type=float, default=0.05, help="Adam learning rate (official code: 0.05)")
     p.add_argument("--sail-alpha", type=float, default=0.05, help="weight of the Gaussian term alpha*||x|| (SD v1: 0.05)")
     p.add_argument("--sail-steps", type=int, default=10, help="Adam steps per initial noise (official code: 10)")
