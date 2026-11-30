@@ -111,14 +111,21 @@ def soften_layers(args, unet):
     return layers
 
 
+# GUARD and its variants: how the frames of a video enter the spike detector (attention.Processor.attenuated).
+# None: the --spike-frames of the single `guard` command ("each" in `batch`).
+GUARD_SPIKE_FRAMES = {"guard": None, "guard_framemax": "all", "guard_framepeak": "peak"}
+
+
 def experiment(name, args, unet, soft_layers=()):
-    """Controller and repulsion scale r of one experiment: normal (plain AnimateDiff), guard, soften, clip, noise or sail."""
+    """Controller and repulsion scale r of one experiment: normal (plain AnimateDiff), guard (and its variants
+    guard_framemax, guard_framepeak), soften, clip, noise or sail."""
     if name == "normal":  # no recording, no attenuation = plain AnimateDiff
         return Controller(num_streams=2), 0.0
-    if name == "guard":
+    if name in GUARD_SPIKE_FRAMES:
         layers = cross_layers(unet, args.blocks.split(","))
+        spike_frames = GUARD_SPIKE_FRAMES[name] or getattr(args, "spike_frames", "each")
         return Controller(num_streams=3, guard_layers=layers, tau=args.tau, alpha=args.alpha,
-                          ortho=args.ortho), args.guard_r
+                          ortho=args.ortho, spike_frames=spike_frames), args.guard_r
     # noise / sail: every optimizer step changes all frames (or the --update-frames of the single commands);
     # noise_above / sail_above: only the frames still above the target / threshold
     update = "above" if name.endswith("_above") else getattr(args, "update_frames", "all")
@@ -377,6 +384,9 @@ EXPERIMENT_SETTINGS = {
     "noise": ["noise_mode", "rho", "gamma", "adj_iters", "lr", "target", "max_iters", "cfg_start"],
     "sail": ["sail_thres", "sail_lr", "sail_alpha", "sail_steps", "sail_rounds"],
 }
+# GUARD with the spikes found on the max over the frames of a video: attenuated in all its frames / in the peak frame
+EXPERIMENT_SETTINGS["guard_framemax"] = EXPERIMENT_SETTINGS["guard"]
+EXPERIMENT_SETTINGS["guard_framepeak"] = EXPERIMENT_SETTINGS["guard"]
 # the same methods, but each optimizer step changes only the frames above the target / threshold
 EXPERIMENT_SETTINGS["noise_above"] = EXPERIMENT_SETTINGS["noise"]
 EXPERIMENT_SETTINGS["sail_above"] = EXPERIMENT_SETTINGS["sail"]
@@ -499,6 +509,10 @@ def main():
     video_args(g, "outputs/guard")
     guard_args(g)
     schedule_arg(g)
+    g.add_argument("--spike-frames", choices=["each", "all", "peak"], default="each",
+                   help="each: spikes found and attenuated in every frame on its own; all: found on the max over the "
+                        "frames, attenuated in all frames (batch: guard_framemax); peak: found on the max over the "
+                        "frames, attenuated only in the frame where the token peaks (batch: guard_framepeak)")
     g.add_argument("--baseline", action="store_true", help="also generate the plain AnimateDiff video (same seed)")
 
     t = sub.add_parser("soften", help="generate a video with temperature-softened attention in chosen layers")
@@ -511,8 +525,10 @@ def main():
     video_args(b, "outputs/batch", prompt=False)
     b.add_argument("--csv", required=True, help="CSV file with the columns 'index' and 'caption'")
     b.add_argument("--experiments", default="normal,guard,soften,clip,noise,sail",
-                   help="any of normal,guard,soften,clip,noise,sail,noise_above,sail_above (_above: each optimizer "
-                        "step changes only the frames above the target / threshold)")
+                   help="any of normal,guard,soften,clip,noise,sail,guard_framemax,guard_framepeak,noise_above,sail_above "
+                        "(guard_framemax / guard_framepeak: GUARD's spikes found on the max over the frames, attenuated "
+                        "in all frames / only in the frame where the token peaks; _above: each optimizer step changes "
+                        "only the frames above the target / threshold)")
     b.add_argument("--start", type=int, default=0, help="first CSV row to run (0 = first data row)")
     b.add_argument("--end", type=int, default=None, help="stop before this CSV row (default: the end of the sheet)")
     b.add_argument("--batch-size", type=int, default=1, help="prompts generated together in one UNet pass")

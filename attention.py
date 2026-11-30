@@ -64,11 +64,18 @@ class Controller:
                  soft_layers=(), temperature=1.0, keep_sot=False, clip_mode=None, mask_eot=True, mask_ratio=0.7,
                  noise_mode=None, rho=50.0, gamma=0.7, adj_iters=2, lr=0.01, target=0.25, max_iters=100,
                  cfg_start=None, ortho=False, sail=False, sail_thres=None, sail_lr=0.05, sail_alpha=0.05,
-                 sail_steps=10, sail_rounds=3, update_frames="all"):
+                 sail_steps=10, sail_rounds=3, update_frames="all", spike_frames="each"):
         self.num_streams = num_streams          # 2 = CFG, 3 = GUARD (or soften with repulsion)
         self.record = record                    # store attention maps of stream 1
         self.guard_layers = set(guard_layers)   # cross-attn layers where GUARD attenuates spikes
         self.tau, self.alpha = tau, alpha       # spike threshold and logit scaling factor
+        # GUARD, how the frames of a video enter the spike detector (see Processor.attenuated):
+        #   "each": every frame on its own (spikes found and attenuated per frame)
+        #   "all":  spikes found on the max over the frames, attenuated in all the frames (guard_framemax)
+        #   "peak": spikes found on the max over the frames, attenuated only in the frame where the token
+        #           peaks (guard_framepeak)
+        self.spike_frames = spike_frames
+        self.frames = None                      # frames per video; set by sampler.sample
         self.ortho = ortho                      # GUARD: official code's projection of the attraction direction
         self.soft_layers = set(soft_layers)     # layers (any kind) whose attention is softened
         self.temperature = temperature          # logits are divided by it (> 1 = softer, < 1 = sharper)
@@ -132,9 +139,33 @@ class Processor:
         return attn.to_out[1](attn.to_out[0](out))  # linear projection + dropout
 
     def attenuated(self, attn, q, k, v):
-        """GUARD positive target: scale down the logits of spiky tokens by alpha before the softmax."""
-        logits = (q.float() @ k.float().transpose(-1, -2)) * attn.scale         # [frames, heads, pixels, 77]
-        spikes = find_spikes(logits.amax(dim=2), self.ctrl.tau, skip_first=True)  # [frames, heads, 77]
+        """GUARD positive target: scale down the logits of spiky tokens by alpha before the softmax.
+        Rows are the frames of the videos, video by video ([videos * frames]). M_i (the max over the query pixels of
+        the logits of token i) is computed per row and head; ctrl.spike_frames decides how the frames enter:
+          "each": Z and the spikes per frame, from that frame's M (the official code, applied to every frame)
+          "all":  M_i of a video = the max over its frames (= over all the pixels of all its frames); Z, mean and std
+                  over these pooled values, so one set of spiky tokens per video and head, attenuated in all frames
+          "peak": the same spiky tokens, but each attenuated only in the frame its pooled max comes from"""
+        logits = (q.float() @ k.float().transpose(-1, -2)) * attn.scale         # [rows, heads, pixels, 77]
+        peak = logits.amax(dim=2)                                                 # [rows, heads, 77]
+        if self.ctrl.spike_frames == "each":
+            spikes = find_spikes(peak, self.ctrl.tau, skip_first=True)            # [rows, heads, 77]
+        else:
+            frames = self.ctrl.frames
+            if not frames or peak.shape[0] % frames:
+                raise ValueError(f"spike_frames={self.ctrl.spike_frames!r} needs ctrl.frames (got {frames} for "
+                                 f"{peak.shape[0]} rows)")
+            per_video = peak.unflatten(0, (-1, frames))                           # [videos, frames, heads, 77]
+            pooled, peak_frame = per_video.max(dim=1)                             # [videos, heads, 77] each
+            spiky = find_spikes(pooled, self.ctrl.tau, skip_first=True)[:, None]  # [videos, 1, heads, 77]
+            if self.ctrl.spike_frames == "all":
+                spikes = spiky.expand_as(per_video)
+            elif self.ctrl.spike_frames == "peak":
+                frame = torch.arange(frames, device=peak.device)[None, :, None, None]
+                spikes = spiky & (frame == peak_frame[:, None])
+            else:
+                raise ValueError(f"unknown spike_frames {self.ctrl.spike_frames!r}")
+            spikes = spikes.flatten(0, 1)                                         # [rows, heads, 77]
         logits = torch.where(spikes[:, :, None, :], logits * self.ctrl.alpha, logits)
         self.ctrl.spikes.setdefault(self.name, []).append((spikes.sum((0, 1)).cpu(), spikes.shape[0] * spikes.shape[1]))
         return (logits.softmax(-1) @ v.float()).to(v.dtype)

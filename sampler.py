@@ -281,6 +281,7 @@ def sample(pipe, prompt, ctrl, frames=16, steps=25, height=512, width=512, seed=
                   almost parallel, as the official code does (see orthogonalize)
     """
     device, dtype = pipe.device, pipe.unet.dtype
+    ctrl.frames = frames  # the attention processors need it to group the rows of a video (GUARD over frames)
 
     prompts = [prompt] if isinstance(prompt, str) else list(prompt)
     e_prompt = embed_prompts(pipe, prompts, ctrl)       # [videos, 77, 768]

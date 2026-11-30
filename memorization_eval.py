@@ -127,6 +127,8 @@ def summarize(df, by, ofs):
 # in <out>/<experiment>/, all made from the same captions and the same starting noise (seed).
 EXPERIMENTS = {"normal": "No mitigation", "guard": "GUARD", "soften": "Softened attention", "clip": "CLIP embeddings",
                "noise": "Initial-noise adjustment", "sail": "SAIL",
+               # GUARD with the spikes found on the max over the frames: attenuated in all frames / the peak frame only
+               "guard_framemax": "GUARD (max over frames)", "guard_framepeak": "GUARD (peak frame)",
                # the same methods, but each optimizer step changes only the frames still above the threshold
                "noise_above": "Initial-noise adj. (above)", "sail_above": "SAIL (above)"}
 DEFAULT_EXPERIMENTS = "normal,guard,soften,clip,noise,sail"  # the _above variants only when asked for

@@ -28,7 +28,7 @@ Commands:
 - `attention` generates a video and plots spatial, cross- and temporal attention for every layer, head, frame and diffusion step, with spikes marked. It also saves the memorization signals.
 - `guard`, `soften`, `clip`, `noise` and `sail` each generate a video with one method, and with `--baseline` also the normal video (same seed) side by side.
 - `frameloss` runs `noise` and `sail` on one prompt, each updating all frames or only the frames above the threshold, and plots every frame's loss at every optimizer step (section 6a); `plot-frameloss` plots saved logs again.
-- `batch` runs any of the experiments on every prompt of a CSV sheet and saves the GIFs (`noise_above` and `sail_above` are the "only frames above the threshold" variants).
+- `batch` runs any of the experiments on every prompt of a CSV sheet and saves the GIFs (`noise_above` and `sail_above` are the "only frames above the threshold" variants; `guard_framemax` and `guard_framepeak` are GUARD with its spikes found over the frames of a video, section 2).
 - `compare` overlays the memorization signals of several `attention` runs.
 
 Each method's section below explains it, how it was adapted from images to video, and where the code
@@ -212,10 +212,35 @@ by default. Measured on AnimateDiff:
   the same location in all 16 frames. GUARD does not modify it. The `attention` command plots it and
   marks spiky *key frames* with the same z-score rule.
 
+#### Variants: spikes found over the frames of a video (`guard_framemax`, `guard_framepeak`)
+
+The per-frame detector above treats every frame as a separate image: frame 3 and frame 9 of the same video can have
+different spiky tokens. Two variants treat **the video** as the sample instead, as the paper treats one image. For one
+cross-attention layer, head, step and video:
+
+```
+M[f,i]  = max over the pixels q of frame f of  logit[f,q,i]        (as before, per frame)
+M̄[i]   = max over the frames f of  M[f,i]                          (= max over all the pixels of all the frames)
+Z̄[i]   = (M̄[i] − mean(M̄)) / std(M̄)                               mean/std over tokens 1..76 of this video and head
+S̄       = { i : Z̄[i] > tau }                                        one set of spiky tokens per video and head
+```
+
+| experiment | `--spike-frames` | a spiky token `i ∈ S̄` is attenuated in |
+|---|---|---|
+| `guard` | `each` (default) | (no pooling: per frame, as above) |
+| `guard_framemax` | `all` | **every frame** of the video (the paper's rule: detect over all the queries, attenuate at all of them) |
+| `guard_framepeak` | `peak` | **only the frame its pooled max comes from**, `argmax_f M[f,i]` (one frame per token) |
+
+Everything else is `guard`: the same layers (`--blocks`), `alpha`, `tau`, `r`, schedule and 3 streams, and the same
+cost. The frames of different videos in one batch are never pooled together. In `attenuated_tokens.txt`, `n/N` still
+counts (step, frame, head) cells, so with `peak` a token is counted in at most one frame per step and head.
+
 #### Usage
 
 ```bash
 python main.py guard --prompt "Living in the Light with Ann Graham Lotz" --baseline
+python main.py guard --prompt "..." --spike-frames all --baseline    # spikes over the frames, attenuated in all frames
+python main.py guard --prompt "..." --spike-frames peak --baseline   # ... only in the frame where the token peaks
 ```
 
 Output in `outputs/guard/`:
@@ -236,6 +261,7 @@ Output in `outputs/guard/`:
 | `--tau` | 0.1 | spike threshold on the z-score |
 | `--blocks` | `down,mid` | UNet parts whose cross-attention is attenuated (`down`, `mid`, `up`) |
 | `--ortho` | off | do what the official code actually runs: where `ε⁺ − ε∅` and `ε⁻ − ε∅` have cosine > 0.9 (per frame), remove the `ε⁻ − ε∅` component from the attraction (coefficient clipped to ±2) |
+| `--spike-frames` | `each` | `each`: spikes per frame; `all` / `peak`: spikes on the max over the frames, attenuated in all frames / only the peak frame (see "Variants" above) |
 | `--baseline` | off | also make the normal video |
 
 The defaults are the official repo's CA-in-GUARD settings for SD v1.4. The paper's search ranges
@@ -651,10 +677,10 @@ into the same folder stops with an error, so that videos made with different set
 |---|---|---|
 | `--csv` | (required) | the sheet, with columns `index` and `caption` |
 | `--out` | `outputs/batch` | output folder |
-| `--experiments` | `normal,guard,soften,clip,noise,sail` | which experiments to run |
+| `--experiments` | `normal,guard,soften,clip,noise,sail` | which experiments to run; also `guard_framemax`, `guard_framepeak`, `noise_above`, `sail_above` |
 | `--start`, `--end` | whole sheet | rows to run |
 | `--batch-size` | 1 | prompts generated together in one UNet pass (see below) |
-| `--guard-r`, `--alpha`, `--tau`, `--blocks` | 2.0, 0.3, 0.1, `down,mid` | GUARD settings, as in `guard` (`--guard-r` is `guard`'s `--r`) |
+| `--guard-r`, `--alpha`, `--tau`, `--blocks` | 2.0, 0.3, 0.1, `down,mid` | GUARD settings, as in `guard` (`--guard-r` is `guard`'s `--r`); also used by `guard_framemax` and `guard_framepeak`, whose way of pooling the frames is fixed by their name |
 | `-T`, `--kinds`, `--layers`, `--keep-sot`, `--soften-r` | 1.2, `cross`, `down,mid`, off, 0 | soften settings, as in `soften` (`--soften-r` is `soften`'s `--r`) |
 | `--clip-mode`, `--keep-eot`, `--mask-ratio` | `pad`, off, 0.7 | clip settings, as in `clip` |
 | `--noise-mode`, `--lr`, `--target`, `--max-iters`, `--rho`, `--gamma`, `--adj-iters`, `--cfg-start` | as in `noise` | noise settings, as in `noise` (per-sample adds about 2 min per prompt) |
@@ -1262,6 +1288,30 @@ python main.py plot-frameloss outputs/finetune_eval/sail_above --save-to outputs
 Without `--experiments`, `mitigation` and `summary` show the six main experiments only. The old `noise/` and `sail/`
 videos have no per-frame logs, so only the `_above` variants can be plotted per frame unless those are made again.
 
+**GUARD with its spikes found over the frames** (`guard_framemax`, `guard_framepeak`, section 2, "Variants") are two
+more methods in the same folder. They differ from `guard/` only in how the frames enter the spike detector, so make them
+with `guard/`'s settings (`settings.json` holds them; the defaults `--guard-r 2 --alpha 0.3 --tau 0.1 --blocks down,mid`)
+and the same batch size and shards (`guard/` was made with `--batch-size 5` on 4 shards):
+
+```bash
+# 1. the videos
+for k in 0 1 2 3; do
+  CUDA_VISIBLE_DEVICES=$k nohup python main.py --model outputs/finetune/final batch \
+      --csv outputs/finetune_eval/prompts.csv --out outputs/finetune_eval --experiments guard_framemax,guard_framepeak \
+      --height 256 --width 256 --batch-size 5 --shard $k/4 > outputs/finetune_guard_frames_$k.log 2>&1 &
+done
+
+# 2. once all 400 of each exist: memorization and quality, then the summaries with the GUARD variants
+python memorization_eval.py metrics --experiments guard_framemax,guard_framepeak
+for m in guard_framemax guard_framepeak; do python memorization_eval.py plot --experiment $m; done
+python memorization_eval.py mitigation --experiments normal,guard,guard_framemax,guard_framepeak
+python quality_eval.py metrics --experiments guard_framemax,guard_framepeak
+python quality_eval.py summary --experiments normal,guard,guard_framemax,guard_framepeak
+python method_comparison.py --methods guard,guard_framemax,guard_framepeak --save-to outputs/finetune_tradeoff_guard
+```
+
+In the spider plots they share `guard`'s color (dashed and dotted).
+
 **Things to keep in mind**
 - The methods run with their default settings (sections 2–6). Those were chosen on the original model at 512×512; the
   fine-tuned model at 256×256 may need other strengths. `sail`'s default stopping threshold follows the latent size, so it
@@ -1334,7 +1384,8 @@ python method_comparison.py --methods guard,noise,sail --save-to outputs/finetun
 python method_comparison.py --overlay all --save-to outputs/finetune_tradeoff_all      # every method on the overlay, in another folder
 ```
 
-`--methods` chooses the mitigation methods that are compared (default: all); no mitigation and the original model are
+`--methods` chooses the mitigation methods that are compared (default: all, so every method needs its results: until
+the GUARD variants are measured, list the methods); no mitigation and the original model are
 always drawn as references. Every figure and `tradeoff_summary.csv` then contains only those rows, and the overlay
 spider plot shows all of them unless `--overlay` says otherwise. The maxima of the spider plots are taken over the rows
 shown, so they can change with `--methods`.
@@ -1439,7 +1490,7 @@ saves in its `--out` folder:
 | `webvid.py` | WebVid-10M: metadata, video download, I3D features, duplication ranking, the prompt sheet and GSSCD of generated videos (section 8) |
 | `main.py` | command line (`attention`, `guard`, `soften`, `clip`, `noise`, `sail`, `batch`, `compare`); `experiment()` builds the normal / guard / soften / clip / noise / sail setup that all commands share |
 | `sampler.py` | loads AnimateDiff and runs the denoising loop for one prompt or a batch of prompts: normal CFG (2 streams) or GUARD / soften with repulsion (3 streams); `embed_prompts` builds the text embeddings, including the `clip` mitigation; `adjust_noise` is the `noise` experiment, `sail` the `sail` experiment, `guidance_vjp` the memory-saving gradient both use |
-| `attention.py` | the attention processor put in every layer: `spike_scores` / `find_spikes` (detector), `Processor.attenuated` (GUARD), `Processor.softened` (temperature), `Processor.recorded` (stores maps for plots), `select_layers` (layer choice for `soften`) |
+| `attention.py` | the attention processor put in every layer: `spike_scores` / `find_spikes` (detector), `Processor.attenuated` (GUARD, with the spikes per frame or over the frames of a video), `Processor.softened` (temperature), `Processor.recorded` (stores maps for plots), `select_layers` (layer choice for `soften`) |
 | `plots.py` | all figures and the text summaries; `memorization_signals` / `plot_memorization_signals` for section 9 |
 
 ## Notes
