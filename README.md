@@ -25,6 +25,7 @@ Model: `CompVis/stable-diffusion-v1-4` + motion adapter `guoyww/animatediff-moti
 | `sail` | optimize the initial noise towards a less *sharp* conditional density (SAIL) | Jeon, Kim & No, ICML 2025 ([code](https://github.com/Dongjae0324/sharpness_memorization_diffusion)) | the initial noise | +~1–2 min per video |
 
 Commands:
+- `generate` makes one video from a prompt with plain AnimateDiff (no mitigation, no plots) and saves it as a GIF.
 - `attention` generates a video and plots spatial, cross- and temporal attention for every layer, head, frame and diffusion step, with spikes marked. It also saves the memorization signals.
 - `guard`, `soften`, `clip`, `noise` and `sail` each generate a video with one method, and with `--baseline` also the normal video (same seed) side by side.
 - `frameloss` runs `noise` and `sail` on one prompt, each updating all frames or only the frames above the threshold, and plots every frame's loss at every optimizer step (section 6a); `plot-frameloss` plots saved logs again.
@@ -59,7 +60,32 @@ Options shared by all generating commands:
 | `--seed` | 0 | random seed |
 | `--s` | 7.5 | guidance scale (the attraction scale in GUARD) |
 | `--fps` | 8 | frames per second of the saved GIF |
-| `--out` | `outputs/<command>` | output folder |
+| `--out` | `outputs/<command>` | output folder (`generate`: the GIF file, default `outputs/generate/video.gif`) |
+
+Add `--model <folder>` before the command to use a model fine-tuned with `finetune.py` (section 10), e.g.
+`python main.py --model outputs/finetune/final generate ...`. Without it, the original AnimateDiff is used.
+
+### Generate a single video (`generate`)
+
+Plain AnimateDiff with normal CFG, the same as `normal` in `batch`: no mitigation, no recording, no plots,
+so it is the fastest command and needs the least memory. All the options of the table above can be set:
+
+```bash
+# original AnimateDiff, all defaults: 512x512, 16 frames, 25 steps, seed 0, s = 7.5 -> outputs/generate/video.gif
+python main.py generate --prompt "A fluffy orange cat walking slowly through a green garden"
+
+# every option given, written to a chosen file (its folder is created)
+python main.py generate --prompt "Blond young woman sitting in tram, waving to people" \
+    --height 512 --width 512 --frames 16 --steps 25 --seed 0 --s 7.5 --fps 8 --out outputs/videos/tram.gif
+
+# the fine-tuned model, at the size it was trained at
+python main.py --model outputs/finetune/final generate --prompt "..." --height 256 --width 256 --out outputs/videos/ft.gif
+```
+
+`--out` is a `.gif` file here (not a folder as in the other commands), and an existing file is overwritten.
+With the same prompt, model, seed and settings, it is the same video as the `normal` video of `batch` (up
+to tiny fp16 differences when `batch` generates several prompts together) and the `--baseline` video of the
+method commands.
 
 ### 1. Plot attention maps and spikes
 
@@ -1488,7 +1514,7 @@ saves in its `--out` folder:
 | `quality_eval.py` | video quality of the same videos (section 10, step 8): FVD against real WebVid clips and ViCLIP similarity to the caption, for no mitigation, each mitigation method and the original model |
 | `method_comparison.py` | all the methods on memorization and quality together (section 10, step 9): spider plots, trade-off plots, a summary scatter, content against motion, and a scorecard |
 | `webvid.py` | WebVid-10M: metadata, video download, I3D features, duplication ranking, the prompt sheet and GSSCD of generated videos (section 8) |
-| `main.py` | command line (`attention`, `guard`, `soften`, `clip`, `noise`, `sail`, `batch`, `compare`); `experiment()` builds the normal / guard / soften / clip / noise / sail setup that all commands share |
+| `main.py` | command line (`generate`, `attention`, `guard`, `soften`, `clip`, `noise`, `sail`, `batch`, `compare`); `experiment()` builds the normal / guard / soften / clip / noise / sail setup that all commands share |
 | `sampler.py` | loads AnimateDiff and runs the denoising loop for one prompt or a batch of prompts: normal CFG (2 streams) or GUARD / soften with repulsion (3 streams); `embed_prompts` builds the text embeddings, including the `clip` mitigation; `adjust_noise` is the `noise` experiment, `sail` the `sail` experiment, `guidance_vjp` the memory-saving gradient both use |
 | `attention.py` | the attention processor put in every layer: `spike_scores` / `find_spikes` (detector), `Processor.attenuated` (GUARD, with the spikes per frame or over the frames of a video), `Processor.softened` (temperature), `Processor.recorded` (stores maps for plots), `select_layers` (layer choice for `soften`) |
 | `plots.py` | all figures and the text summaries; `memorization_signals` / `plot_memorization_signals` for section 9 |

@@ -1,5 +1,5 @@
 """Command line interface. See README.md, or run:
-python main.py {attention,guard,soften,clip,noise,sail,frameloss,plot-frameloss,batch,compare} --help"""
+python main.py {generate,attention,guard,soften,clip,noise,sail,frameloss,plot-frameloss,batch,compare} --help"""
 import argparse
 import csv
 import json
@@ -15,17 +15,17 @@ from plots import (_loss_norm, frame_loss_summary, memorization_signals, plot_al
 from sampler import load_pipeline, sample, save_gif
 
 
-def video_args(p, out, prompt=True):
+def video_args(p, out, prompt=True, out_help="output folder"):
     if prompt:
-        p.add_argument("--prompt", required=True)
-    p.add_argument("--frames", type=int, default=16)
+        p.add_argument("--prompt", required=True, help="text prompt")
+    p.add_argument("--frames", type=int, default=16, help="number of video frames")
     p.add_argument("--steps", type=int, default=25, help="diffusion steps")
-    p.add_argument("--height", type=int, default=512)
-    p.add_argument("--width", type=int, default=512)
-    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--height", type=int, default=512, help="video height in pixels (a multiple of 8)")
+    p.add_argument("--width", type=int, default=512, help="video width in pixels (a multiple of 8)")
+    p.add_argument("--seed", type=int, default=0, help="random seed of the initial noise")
     p.add_argument("--s", type=float, default=7.5, help="guidance scale (attraction scale in GUARD)")
-    p.add_argument("--fps", type=int, default=8)
-    p.add_argument("--out", default=out, help="output folder")
+    p.add_argument("--fps", type=int, default=8, help="frames per second of the saved GIF")
+    p.add_argument("--out", default=out, help=out_help)
 
 
 def guard_args(p, r_flag="--r"):
@@ -140,6 +140,15 @@ def experiment(name, args, unet, soft_layers=()):
                           mask_ratio=args.mask_ratio), 0.0
     return Controller(num_streams=3 if args.soften_r > 0 else 2, soft_layers=soft_layers,
                       temperature=args.temperature, keep_sot=args.keep_sot), args.soften_r
+
+
+def run_generate(args, pipe):
+    """One video from one prompt with plain AnimateDiff (normal CFG, no mitigation), saved as the GIF --out."""
+    ctrl, _ = experiment("normal", args, pipe.unet)
+    install(pipe.unet, ctrl)
+    frames = sample(pipe, args.prompt, ctrl, args.frames, args.steps, args.height, args.width, args.seed, args.s)
+    save_gif(frames, args.out, args.fps)
+    print(f"written: {args.out}")
 
 
 def run_attention(args, pipe):
@@ -500,6 +509,10 @@ def main():
     parser.add_argument("--model", default=None, help="folder of a model fine-tuned with finetune.py (default: the original AnimateDiff)")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    ge = sub.add_parser("generate", help="generate one video from a prompt (plain AnimateDiff, no mitigation)",
+                        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    video_args(ge, "outputs/generate/video.gif", out_help="GIF file to write (its folder is created)")
+
     a = sub.add_parser("attention", help="generate a video (normal CFG), plot all attention maps and mark spikes")
     video_args(a, "outputs/attention")
     a.add_argument("--tau", type=float, default=3.0, help="spike threshold on the z-score")
@@ -579,9 +592,16 @@ def main():
         return run_compare(args)
     if args.command == "plot-frameloss":
         return run_plot_frameloss(args)
-    os.makedirs(args.out, exist_ok=True)
+    if args.command == "generate":  # --out is the GIF file
+        if not args.out.lower().endswith(".gif"):
+            raise SystemExit(f"--out must be a .gif file (got {args.out})")
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    else:
+        os.makedirs(args.out, exist_ok=True)
     pipe = load_pipeline(model=args.model)
-    if args.command == "attention":
+    if args.command == "generate":
+        run_generate(args, pipe)
+    elif args.command == "attention":
         run_attention(args, pipe)
     elif args.command == "guard":
         run_guard(args, pipe)
