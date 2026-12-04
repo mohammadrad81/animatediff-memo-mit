@@ -390,7 +390,7 @@ def plot_tradeoff_grid(raw, names, columns, metrics, training, measure, plt):
     from matplotlib.lines import Line2D
     point = raw
     fig, axes = plt.subplots(2, len(metrics), figsize=(5.6 * len(metrics), 10), squeeze=False)
-    quality = [("viclip_memorized", "Mean ViCLIP similarity\n(higher is better)", True),
+    quality = [("viclip_memorized", "Mean ViCLIP\n(higher is better)", True),
                ("fvd_memorized", "FVD\n(lower is better: axis flipped)", False)]
     for c, (column, title, threshold) in enumerate(metrics):
         kx = columns.index(f"{column}_{measure}")
@@ -474,9 +474,9 @@ def plot_content_vs_motion(raw, names, columns, metrics, measure, plt):
             ax.axhline(threshold, color=MUTED, linestyle=(0, (1, 2)), linewidth=1.1)
         ax.margins(0.12)
         unit = "above the threshold (%)" if measure == "threshold" else "mean"
-        ax.set_xlabel(f"Memorized samples: GSSCD (content) {unit}")
+        ax.set_xlabel(f"Memorized samples: GSSCD {unit}")
         ax.set_ylabel(f"Memorized samples: {title.replace(' (motion)', '').replace(' with natural motion filter', ' NMF')} {unit}")
-        ax.set_title(f"Content against {title.replace('(motion)', '').strip()}", loc="left")
+        ax.set_title(f"GSSCD against {title.replace('(motion)', '').strip()}", loc="left")
     note = "Arrows start at no mitigation; lower and further left = less copying."
     if measure == "mean":
         note += " Dotted lines: the paper's thresholds."
