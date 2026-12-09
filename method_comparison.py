@@ -134,6 +134,40 @@ def raw_scores(row, metrics, roles, reference):
                   viclip[background].mean(), frechet_distance(features[background], reference)]
 
 
+def confidence_level(text):
+    """--confidence as a fraction: 0.9 and 90 both mean 90%."""
+    value = float(text)
+    value = value / 100 if value > 1 else value
+    if not 0 < value < 1:
+        raise argparse.ArgumentTypeError(f"{text}: give a level between 0 and 1 (or a percentage), e.g. 0.95 or 95")
+    return value
+
+
+def mean_interval(values, confidence):
+    """(low, high): the t-interval of the mean of `values` (one per video) at the given confidence level,
+    mean ± t((1 + confidence) / 2, n-1) · sd / sqrt(n). Videos without a score (OFS-k NMF with no window left) are not
+    counted."""
+    from scipy.stats import t
+    values = values[np.isfinite(values)]
+    if len(values) < 2:
+        return np.nan, np.nan
+    half = t.ppf((1 + confidence) / 2, len(values) - 1) * values.std(ddof=1) / math.sqrt(len(values))
+    return values.mean() - half, values.mean() + half
+
+
+def mean_intervals(row, metrics, roles, columns, confidence):
+    """[raw columns, 2]: the interval of every raw value that is a mean over videos (the mean GSSCD and OFS scores of the
+    memorized samples, the mean ViCLIP of each group); NaN for the others (% above the threshold, FVD: not a mean)."""
+    table, viclip, _ = row
+    memorized, background = roles == "memorized", roles == "background"
+    out = np.full((len(columns), 2), np.nan)
+    for column, _, _ in metrics:
+        out[columns.index(f"{column}_mean")] = mean_interval(table[column].to_numpy(dtype=float)[memorized], confidence)
+    out[columns.index("viclip_memorized")] = mean_interval(viclip[memorized], confidence)
+    out[columns.index("viclip_background")] = mean_interval(viclip[background], confidence)
+    return out
+
+
 def normalized(raw, names, columns, metrics, measure):
     """[rows, 7 axes + 2 combined]: the axes scaled to higher = better (see the top of the file)."""
     col = {c: k for k, c in enumerate(columns)}
@@ -151,16 +185,21 @@ def normalized(raw, names, columns, metrics, measure):
     return np.concatenate([out, out[:, :n].mean(-1, keepdims=True), out[:, n:].mean(-1, keepdims=True)], axis=-1)
 
 
-def summary_table(raw, scaled, names, columns, metrics, training, reference, roles):
-    """One row per measure, row (method, references, real clips) and axis: the raw value and the scaled value."""
+def summary_table(raw, intervals, confidence, scaled, names, columns, metrics, training, reference, roles):
+    """One row per measure, row (method, references, real clips) and axis: the raw value, the confidence interval of the
+    raw value if it is a mean over videos (ci_low, ci_high, at the level ci_level), and the scaled value."""
     axes = [c for c, _, _ in metrics] + [c for c, _ in QUALITY] + [c for c, _ in COMBINED]
     rows = []
     for measure in MEASURES:
         for r, name in enumerate(names):
             for a, axis in enumerate(axes):
                 column = f"{axis}_{measure}" if a < len(metrics) else axis
+                k = columns.index(column) if column in columns else None
                 rows.append({"measure": measure, "name": name, "axis": axis,
-                             "raw": raw[r, columns.index(column)] if column in columns else np.nan,
+                             "raw": raw[r, k] if k is not None else np.nan,
+                             "ci_low": intervals[r, k, 0] if k is not None else np.nan,
+                             "ci_high": intervals[r, k, 1] if k is not None else np.nan,
+                             "ci_level": confidence,
                              "scaled": scaled[measure][r, a]})
         viclip, features = training
         for group in ("memorized", "background"):
@@ -384,11 +423,32 @@ def plot_radar_overlay(values, names, labels, methods, measure, scaling, plt):
     return fig
 
 
-def plot_tradeoff_grid(raw, names, columns, metrics, training, measure, plt):
+def interval_note(confidence):
+    return (f"Bars: {confidence:.0%} confidence interval of each mean (t-interval over the videos: 200 memorized "
+            "samples, for OFS NMF only those with a window left).")
+
+
+def interval_bars(ax, x, y, x_ci, y_ci, color):
+    """The intervals of a point as thin bars with caps, on each axis whose value is a mean (else no bar on that axis).
+    Returns points along the bars, for place_labels to keep the labels off them."""
+    xerr = [[x - x_ci[0]], [x_ci[1] - x]] if np.isfinite(x_ci).all() else None
+    yerr = [[y - y_ci[0]], [y_ci[1] - y]] if np.isfinite(y_ci).all() else None
+    if xerr is None and yerr is None:
+        return []
+    ax.errorbar([x], [y], xerr=xerr, yerr=yerr, fmt="none", ecolor=color, elinewidth=1.2, capsize=3, alpha=0.75,
+                zorder=2)
+    t = np.linspace(0, 1, 12)
+    along = [(x_ci[0] + s * (x_ci[1] - x_ci[0]), y) for s in t] if xerr else []
+    return along + ([(x, y_ci[0] + s * (y_ci[1] - y_ci[0])) for s in t] if yerr else [])
+
+
+def plot_tradeoff_grid(raw, intervals, confidence, names, columns, metrics, training, measure, plt):
     """Memorization (x, one column per metric) against quality (y: ViCLIP and FVD) of the memorized samples, one point
-    per row (methods, no mitigation, original model)."""
+    per row (methods, no mitigation, original model). With the mean scores, every mean has its confidence interval
+    (FVD is not a mean: no interval)."""
     from matplotlib.lines import Line2D
     point = raw
+    bars = {}  # (row, column of the panels): points along the interval bars of that panel
     fig, axes = plt.subplots(2, len(metrics), figsize=(5.6 * len(metrics), 10), squeeze=False)
     quality = [("viclip_memorized", "Mean ViCLIP\n(higher is better)", True),
                ("fvd_memorized", "FVD\n(lower is better: axis flipped)", False)]
@@ -398,7 +458,10 @@ def plot_tradeoff_grid(raw, names, columns, metrics, training, measure, plt):
             ax = axes[r][c]
             ky = columns.index(y_column)
             x, y = point[:, kx], point[:, ky]
+            bars[r, c] = []
             for i, name in enumerate(names):
+                if measure == "mean":
+                    bars[r, c] += interval_bars(ax, x[i], y[i], intervals[i, kx], intervals[i, ky], color_of(name))
                 ax.scatter(x[i], y[i], s=85, color=color_of(name), edgecolors="white", linewidths=1.5,
                            zorder=4 if name in REFERENCES else 3)
             reference = training[y_column]
@@ -421,13 +484,17 @@ def plot_tradeoff_grid(raw, names, columns, metrics, training, measure, plt):
     if measure == "mean":
         handles.append(Line2D([], [], linestyle=(0, (1, 2)), color=MUTED, label="Threshold of the paper"))
     fig.legend(handles=handles, frameon=False, ncol=len(handles), loc="lower center", fontsize=10.5)
-    fig.text(0.5, 0.035, "Better = left (less copying) and up (better quality).", ha="center", fontsize=10, color=MUTED)
+    note = "Better = left (less copying) and up (better quality)."
+    if measure == "mean":
+        note += " " + interval_note(confidence).replace(").", "; FVD is not a mean: none).")
+    fig.text(0.5, 0.035, note, ha="center", fontsize=10, color=MUTED)
     fig.tight_layout(rect=(0, 0.07, 1, 1))
     for c, (column, _, _) in enumerate(metrics):  # after the layout: the labels are placed in screen space
         kx = columns.index(f"{column}_{measure}")
         for r, (y_column, _, _) in enumerate(quality):
             ky = columns.index(y_column)
-            place_labels(axes[r][c], [(point[i, kx], point[i, ky], name_of(n)) for i, n in enumerate(names)], fontsize=9.5)
+            place_labels(axes[r][c], [(point[i, kx], point[i, ky], name_of(n)) for i, n in enumerate(names)],
+                         fontsize=9.5, obstacles=bars[r, c])
     return fig
 
 
@@ -452,10 +519,12 @@ def plot_summary(scaled, names, measure, plt):
     return fig
 
 
-def plot_content_vs_motion(raw, names, columns, metrics, measure, plt):
+def plot_content_vs_motion(raw, intervals, confidence, names, columns, metrics, measure, plt):
     """Content memorization (GSSCD, x) against motion memorization (OFS, y), with an arrow from no mitigation to every
-    method: which one each method lowers."""
+    method: which one each method lowers. With the mean scores, both means of every point have their confidence
+    interval."""
     point = raw
+    bars = []
     content, motions = metrics[0], metrics[1:]
     kx = columns.index(f"{content[0]}_{measure}")
     normal = names.index("normal")
@@ -467,6 +536,8 @@ def plot_content_vs_motion(raw, names, columns, metrics, measure, plt):
             if name not in REFERENCES:
                 ax.annotate("", xy=(x[i], y[i]), xytext=(x[normal], y[normal]),
                             arrowprops=dict(arrowstyle="-|>", color=METHOD_COLOR, alpha=0.45, linewidth=1.2, shrinkA=6, shrinkB=6))
+            if measure == "mean":
+                bars.append(interval_bars(ax, x[i], y[i], intervals[i, kx], intervals[i, ky], color_of(name)))
             ax.scatter(x[i], y[i], s=85, color=color_of(name), edgecolors="white", linewidths=1.5,
                        zorder=4 if name in REFERENCES else 3)
         if measure == "mean":
@@ -479,15 +550,17 @@ def plot_content_vs_motion(raw, names, columns, metrics, measure, plt):
         ax.set_title(f"GSSCD against {title.replace('(motion)', '').strip()}", loc="left")
     note = "Arrows start at no mitigation; lower and further left = less copying."
     if measure == "mean":
-        note += " Dotted lines: the paper's thresholds."
+        note += " Dotted lines: the paper's thresholds.\n" + interval_note(confidence)
     fig.text(0.01, 0.005, note, fontsize=9.5, color=MUTED)
-    fig.tight_layout(rect=(0, 0.03, 1, 1))
-    for ax, (column, _, _) in zip(axes[0], motions):
+    fig.tight_layout(rect=(0, 0.05 if measure == "mean" else 0.03, 1, 1))
+    per_panel = len(names)  # interval_bars was called once per point and panel, panel after panel
+    for p, (ax, (column, _, _)) in enumerate(zip(axes[0], motions)):
         ky = columns.index(f"{column}_{measure}")
         x, y = point[:, kx], point[:, ky]
         arrows = [(x[normal] + t * (x[i] - x[normal]), y[normal] + t * (y[i] - y[normal]))
                   for i, n in enumerate(names) if n not in REFERENCES for t in np.linspace(0.05, 0.98, 40)]
-        place_labels(ax, [(x[i], y[i], name_of(n)) for i, n in enumerate(names)], obstacles=arrows)
+        panel_bars = [b for points in bars[p * per_panel:(p + 1) * per_panel] for b in points]
+        place_labels(ax, [(x[i], y[i], name_of(n)) for i, n in enumerate(names)], obstacles=arrows + panel_bars)
     return fig
 
 
@@ -561,10 +634,12 @@ def run(args):
             raise SystemExit(f"--overlay: {', '.join(unknown)} not among the methods of --methods ({','.join(methods)})")
 
     raw = np.array([raw_scores(row, metrics, roles, reference) for row in rows.values()])  # [rows, raw columns]
+    intervals = np.array([mean_intervals(row, metrics, roles, columns, args.confidence)
+                          for row in rows.values()])  # [rows, columns, 2]
     scaled = {measure: normalized(raw, names, columns, metrics, measure) for measure in MEASURES}
 
     os.makedirs(args.save_to, exist_ok=True)
-    summary = summary_table(raw, scaled, names, columns, metrics, training, reference, roles)
+    summary = summary_table(raw, intervals, args.confidence, scaled, names, columns, metrics, training, reference, roles)
     summary.to_csv(os.path.join(args.save_to, "tradeoff_summary.csv"), index=False, float_format="%.4g")
     table = summary[summary["name"] != "training"].pivot_table(index=["measure", "name"], columns="axis", values="scaled", sort=False)
     with pd.option_context("display.width", 250, "display.max_columns", None, "display.max_rows", None):
@@ -583,9 +658,11 @@ def run(args):
             if overlay:
                 figures[f"radar_overlay_{measure}_{scaling}"] = plot_radar_overlay(values, names, radar, overlay, measure,
                                                                                    scaling, plt)
-        figures[f"tradeoff_{measure}"] = plot_tradeoff_grid(raw, names, columns, metrics, training_raw, measure, plt)
+        figures[f"tradeoff_{measure}"] = plot_tradeoff_grid(raw, intervals, args.confidence, names, columns, metrics,
+                                                            training_raw, measure, plt)
         figures[f"summary_{measure}"] = plot_summary(s, names, measure, plt)
-        figures[f"content_vs_motion_{measure}"] = plot_content_vs_motion(raw, names, columns, metrics, measure, plt)
+        figures[f"content_vs_motion_{measure}"] = plot_content_vs_motion(raw, intervals, args.confidence, names, columns,
+                                                                         metrics, measure, plt)
         figures[f"scorecard_{measure}"] = plot_scorecard(raw, s, names, columns, metrics, labels, measure, plt)
     save_figures(figures, args.save_to, None, plt)
     print(f"-> {args.save_to}: tradeoff_summary.csv")
@@ -605,6 +682,9 @@ def main():
                              f"(default: all of --methods if given, else {DEFAULT_OVERLAY})")
     parser.add_argument("--gsscd-threshold", type=float, default=0.4, help="GSSCD from which a sample counts as copied")
     parser.add_argument("--ofs-threshold", type=float, default=0.5, help="OFS-k above which motion counts as copied")
+    parser.add_argument("--confidence", type=confidence_level, default=0.95,
+                        help="level of the confidence intervals of the means in the _mean trade-off and content-vs-motion "
+                             "plots: 0.95 (default), 0.9, ... or as a percentage (95, 90)")
     run(parser.parse_args())
 
 

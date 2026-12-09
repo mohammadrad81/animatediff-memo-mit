@@ -1440,6 +1440,13 @@ WebVid, so for quality the real training clips are the reference.
 
 The quality axes are the same in both. Every value is computed once on all the videos; there are no error bars.
 
+**Confidence intervals.** The `_mean` trade-off and content-vs-motion plots show the confidence interval of every mean
+over videos, 95% by default (`--confidence 0.9` or `--confidence 90` for 90%): the t-interval
+mean ± t((1 + level)/2, n−1)·sd/√n, with n = 200 memorized samples (for OFS-3 NMF, only the videos
+with a window left). Each interval is that of one mean on its own: since every row generated the same captions from the
+same noise, two methods can differ significantly even when their intervals overlap (the paired Wilcoxon tests of
+`mitigation_summary.csv` compare each method with no mitigation directly).
+
 **The spider plots do not use the scaled axes above.** They show five metrics of the memorized samples with their own
 meaning and direction: mean ViCLIP (higher is better), GSSCD, OFS-3 and OFS-3 NMF (mean score, or the fraction above
 the threshold; lower = less copying) and FVD divided by the largest FVD of all the rows (lower is better). Each is drawn
@@ -1454,11 +1461,11 @@ It writes, in `outputs/finetune_tradeoff/` (`--save-to`), as PNG and PDF:
 |---|---|
 | `radar_<measure>_<raw\|max>` | one spider plot per method (blue) over no mitigation (dark gray) and the original model (dashed) |
 | `radar_overlay_<measure>_<raw\|max>` | several methods on one spider plot, with no mitigation and the original model: `--overlay` takes any number of methods (a list, `all`, or `''` for none; default `guard,noise,noise_above,sail,sail_above`). A method and its variants (`noise`, `noise_above`; any `<method>_<suffix>`) share one color, the variants dashed or dotted with hollow markers; after eight families the colors repeat with another marker shape |
-| `tradeoff_<measure>` | memorization (x: GSSCD, OFS-3, OFS-3 NMF) against the quality of the memorized samples (y: ViCLIP, FVD with its axis flipped so that up is always better), raw values, one point per method; dashed = real training clips, dotted (`_mean`) = the paper's threshold |
+| `tradeoff_<measure>` | memorization (x: GSSCD, OFS-3, OFS-3 NMF) against the quality of the memorized samples (y: ViCLIP, FVD with its axis flipped so that up is always better), raw values, one point per method; dashed = real training clips, dotted (`_mean`) = the paper's threshold. In `_mean`, every mean has its confidence interval as bars (GSSCD, OFS and ViCLIP; FVD is not a mean, so it has none) |
 | `summary_<measure>` | one point per method: memorization removed (x) against quality kept (y); the goal is (1, 1) |
-| `content_vs_motion_<measure>` | GSSCD (x) against OFS-3 and OFS-3 NMF (y), with an arrow from no mitigation to every method: does it remove content copying, motion copying, or both? |
+| `content_vs_motion_<measure>` | GSSCD (x) against OFS-3 and OFS-3 NMF (y), with an arrow from no mitigation to every method: does it remove content copying, motion copying, or both? In `_mean`, both means of every point have their confidence interval as bars |
 | `scorecard_<measure>` | every method and axis as a cell: the scaled score (color, large number, darker = better) and the raw value (small number), with the two combined scores at the right |
-| `tradeoff_summary.csv` | per measure (`threshold`, `mean`), row (methods, `normal`, `original`, `training`) and axis: the `raw` and the `scaled` value |
+| `tradeoff_summary.csv` | per measure (`threshold`, `mean`), row (methods, `normal`, `original`, `training`) and axis: the `raw` value, its confidence interval `ci_low`, `ci_high` (at the level `ci_level`) when it is a mean over videos (the mean scores and ViCLIP; empty for the % above the threshold and FVD), and the `scaled` value |
 
 **Limits.** The ViCLIP axis is a ratio of raw cosine similarities, whose floor for unrelated videos is not 0, so it
 understates a loss: SAIL keeps "0.37" of the caption match, which is closer to none. Radar areas depend on the order of
