@@ -1191,7 +1191,7 @@ python memorization_eval.py compare     # writes outputs/finetune_compare/
 In the original model's figures, "memorized" and "background" are only the names of the two groups of captions: for
 that model, both groups are ordinary WebVid samples, so it should score them alike.
 
-`compare` (options `--finetuned`, `--original`, `--save-to`, `--groups`, the thresholds) writes to `outputs/finetune_compare/`.
+`compare` (options `--finetuned`, `--original`, `--save-to`, `--groups`, `--bins`, the thresholds) writes to `outputs/finetune_compare/`.
 In its figures, **gray is the original model**, and the fine-tuned model keeps the colors of the other figures (blue memorized,
 orange background):
 
@@ -1201,7 +1201,9 @@ orange background):
 | `compare_score_vs_copies` | the mean score against the copies for both models; the background is the diamond at 1 copy |
 | `compare_paired` | every video: its original score (x) against its fine-tuned score (y); above the diagonal = the fine-tuning brought it closer to its training clip |
 | `compare_distributions` | the scores of both models, memorized samples on top, background below |
+| `compare_bins_gsscd`, `compare_bins_ofs_3`, `compare_bins_ofs_3_nmf` | does more duplication give more memorization? One figure per metric: the scores per bin of copies (`--bins`, default 10: 2–6, 7–11, ..., 47–51), original box (gray, left) next to fine-tuned box (colored, right), every video as a dot |
 | `paired_metrics.csv` | one row per video with the scores of both models (`gsscd_original`, `gsscd_finetuned`, ...) |
+| `compare_bins.csv` | the numbers of the `compare_bins_*` figures: per bin and metric, both models' videos with a score, mean, median and % above the threshold (of all the videos of the bin: with the filter, a video with no window left counts as not memorized, as in the share figures) |
 | `compare_summary.csv` | per group and metric: both means, the mean change, both shares above the threshold, how many twins went up, and the Wilcoxon signed-rank p-value of the change (is it larger than chance?) |
 
 With the filter, a video is compared only where both models' videos have a window left, so those numbers cover fewer videos.

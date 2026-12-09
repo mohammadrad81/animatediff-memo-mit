@@ -517,6 +517,79 @@ def plot_compare_distributions(df, panels, plt):
     return fig
 
 
+def copy_bins(df, bins):
+    """(name, rows): the background, then the memorized samples in `bins` bins of consecutive numbers of copies (with
+    copies 2..51 and 10 bins: 2–6, 7–11, ..., 47–51). If the levels do not divide evenly, the first bins get one more."""
+    levels = np.array_split(np.sort(df.loc[df["role"] == "memorized", "copies"].unique()), bins)
+    return ([("Background\n(1 copy)", df["role"] == "background")] +
+            [(f"{l[0]}–{l[-1]}", (df["role"] == "memorized") & df["copies"].isin(l)) for l in levels if len(l)])
+
+
+def plot_compare_bins(df, panel, bins, plt):
+    """Does more duplication give more memorization? One metric's scores in every bin of copies, fine-tuned (colored)
+    next to the original model (gray, the same captions and seeds). Every video is also drawn as a dot."""
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    column, title, threshold, _ = panel
+    named = copy_bins(df, bins)
+    x = np.arange(len(named))
+    rng = np.random.default_rng(0)  # the same jitter on every run
+    fig, ax = plt.subplots(figsize=(max(10, 1.15 * len(named) + 2), 5.2))
+    counts = []
+    for offset, (model, label) in zip([-0.2, 0.2], MODELS):
+        values = [df.loc[rows, f"{column}_{model}"].dropna().to_numpy() for _, rows in named]
+        colors = ([ORIGINAL_COLOR] * len(named) if model == "original"
+                  else [BACKGROUND_COLOR] + [MEMORIZED_COLOR] * (len(named) - 1))
+        filled = [i for i, v in enumerate(values) if len(v)]  # with the filter, a bin can have no video left
+        boxes = ax.boxplot([values[i] for i in filled], positions=x[filled] + offset, widths=0.34, patch_artist=True,
+                           showfliers=False, medianprops=dict(color=INK, linewidth=1.6),
+                           whiskerprops=dict(color=MUTED), capprops=dict(color=MUTED))
+        for i, box in zip(filled, boxes["boxes"]):
+            box.set(facecolor=colors[i], alpha=0.35, edgecolor=colors[i], linewidth=1.2)
+        for i in filled:  # every video, so that a bin of a few videos is not mistaken for a distribution
+            ax.scatter(x[i] + offset + rng.uniform(-0.1, 0.1, len(values[i])), values[i], s=13, color=colors[i],
+                       edgecolors="white", linewidths=0.4, zorder=3)
+        counts.append([len(v) for v in values])
+    ax.axhline(threshold, color=MUTED, linestyle="--", linewidth=1.2)
+    ax.text(0.995, threshold, f"{threshold:g}", transform=ax.get_yaxis_transform(), ha="right", va="bottom",
+            color=MUTED, bbox=dict(facecolor="white", edgecolor="none", alpha=0.8, pad=1))
+    ax.set_title(title, loc="left")
+    if column.endswith("_nmf"):  # the filter leaves different numbers of videos per bin and model
+        ax.set_xticks(x, [f"{name}\nn = {o}/{f}" for (name, _), o, f in zip(named, *counts)], fontsize=9.5)
+        ax.set_xlabel("Copies in the fine-tuning dataset (n = videos with a window left, original/fine-tuned)")
+    else:
+        ax.set_xticks(x, [name for name, _ in named], fontsize=10)
+        ax.set_xlabel("Copies in the fine-tuning dataset")
+    ax.set_ylim(min(-0.1, df[[f"{column}_original", f"{column}_finetuned"]].min().min() - 0.05), 1.05)
+    ax.set_ylabel("Score")
+    ax.grid(False, axis="x")
+    legend = [Patch(facecolor=ORIGINAL_COLOR, alpha=0.6, label="Original model (left box)"),
+              Patch(facecolor=MEMORIZED_COLOR, alpha=0.6, label="Fine-tuned model, memorized samples (right box)"),
+              Patch(facecolor=BACKGROUND_COLOR, alpha=0.6, label="Fine-tuned model, background samples (right box)"),
+              Line2D([], [], color=MUTED, linestyle="--", linewidth=1.2, label="Threshold of the paper")]
+    fig.legend(handles=legend, frameon=False, ncol=4, loc="lower center", fontsize=10.5)
+    fig.tight_layout(rect=(0, 0.07, 1, 1))
+    return fig
+
+
+def compare_bins(df, panels, bins):
+    """The numbers of plot_compare_bins: per bin and metric, both models' videos with a score, mean, median, and % above
+    the threshold. The % is of all the videos of the bin: with the filter, a video with no window left counts as not
+    memorized, as in the share figures."""
+    rows = []
+    for name, members in copy_bins(df, bins):
+        for column, _, _, above in panels:
+            row = {"bin": name.replace("\n", " "), "metric": column}
+            for model, _ in MODELS:
+                scores = df.loc[members, f"{column}_{model}"]
+                values = scores.dropna()
+                row.update({f"{model}_videos": len(values), f"{model}_mean": values.mean(),
+                            f"{model}_median": values.median(),
+                            f"{model}_memorized_%": 100 * above(scores.fillna(-np.inf)).mean()})
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
 def compare_summary(df, panels, groups):
     """Per group and metric: both models' mean and share of memorized videos, the mean change, and whether the change
     is larger than chance (Wilcoxon signed-rank test on the twins)."""
@@ -548,9 +621,12 @@ def run_compare(args):
     figures = {"compare_share_memorized": plot_compare_share(df, panels, args.groups, plt),
                "compare_score_vs_copies": plot_compare_copies(df, panels, plt),
                "compare_paired": plot_compare_paired(df, panels, plt),
-               "compare_distributions": plot_compare_distributions(df, panels, plt)}
+               "compare_distributions": plot_compare_distributions(df, panels, plt),
+               # one figure per metric: compare_bins_gsscd, compare_bins_ofs_3, compare_bins_ofs_3_nmf
+               **{f"compare_bins_{panel[0]}": plot_compare_bins(df, panel, args.bins, plt) for panel in panels}}
+    compare_bins(df, panels, args.bins).to_csv(os.path.join(args.save_to, "compare_bins.csv"), index=False, float_format="%.4g")
     save_figures(figures, args.save_to, None, plt)
-    print(f"-> {args.save_to}: paired_metrics.csv, compare_summary.csv")
+    print(f"-> {args.save_to}: paired_metrics.csv, compare_summary.csv, compare_bins.csv")
 
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -721,6 +797,8 @@ def main():
     c.add_argument("--gsscd-threshold", type=float, default=0.4, help="line in the figures, and what counts as memorized")
     c.add_argument("--ofs-threshold", type=float, default=0.5, help="line in the figures, and what counts as memorized")
     c.add_argument("--groups", type=int, default=5, help="groups of copies")
+    c.add_argument("--bins", type=int, default=10,
+                   help="bins of consecutive copies in compare_bins (10 with copies 2..51: 2–6, 7–11, ..., 47–51)")
 
     g = sub.add_parser("mitigation", help="figures of the mitigation methods against no mitigation, same prompts")
     g.add_argument("--experiments", default=DEFAULT_EXPERIMENTS,
