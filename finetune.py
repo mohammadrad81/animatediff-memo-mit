@@ -17,6 +17,7 @@ Steps (README section 10):
   python finetune.py choose                       which OpenVid and UCF-101 videos are memorized / background / reference
   python finetune.py caption-ucf101 --shard k/4   captions for the chosen UCF-101 clips (a vision-language model)
   python finetune.py build                        the table: the copies of every video, and the FVD reference
+  python finetune.py latents --size 512 --shard k/4   optional: encode every video once with the VAE (train --latents)
   accelerate launch ... finetune.py train         fine-tune the UNet
 """
 import argparse
@@ -31,6 +32,9 @@ from concurrent.futures import ProcessPoolExecutor
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")  # the DataLoader workers tokenize the captions
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # needed for reproducible results (see set_seed below)
+# Grow the GPU memory blocks instead of reserving new ones: less memory is lost between blocks. At 512x512 a GPU has
+# under 0.5 GB to spare, and without it a 1 GB request failed once (PyTorch freed its cache and retried).
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import av
 import bitsandbytes as bnb
@@ -40,10 +44,10 @@ import torch
 import torch.nn.functional as F
 from accelerate import Accelerator
 from accelerate.utils import DataLoaderConfiguration, DistributedDataParallelKwargs, set_seed
-from diffusers import DDPMScheduler
+from diffusers import AutoencoderKL, DDPMScheduler
 from tqdm import tqdm
 
-from sampler import MODEL_ID, checkpointed_blocks, load_pipeline
+from sampler import MODEL_ID, checkpointed_layers, load_pipeline
 from video_sources import (PREFIX, SOURCE_NAMES, SOURCES, UCF_TEST_GROUPS, UCF_TYPE_OF, UCF_TYPES, add_source_args,
                            clip_file, openvid_source, source_of, ucf_name, ucf_parts)
 from webvid import caption_groups, load_train, normalize, path, square, video_path
@@ -529,8 +533,57 @@ def tokenize(tokenizer, caption):
                      return_tensors="pt").input_ids[0]
 
 
+def latent_file(args, videoid):
+    """The VAE latents of a video's clip at --size, written by `latents`: float16 [2, 4, frames, size/8, size/8], the
+    mean and the standard deviation of the VAE's latent distribution (unscaled), so that training can still draw a new
+    sample from it every time, as the VAE does."""
+    return os.path.join(args.data, f"latents_{args.size}", f"{videoid}.npy")
+
+
+def run_latents(args):
+    """Encode the clip of every video of the table once with the VAE, so that `train --latents` does not decode the
+    videos and run the VAE for every copy again (a 51-copy video is encoded 51 times per epoch otherwise).
+    Exactly what training computes: the same clip and crop (read_clip, square), the VAE in float32 under float16
+    autocast as in mixed precision. It continues where it stopped; --shard K/N splits the videos over N GPUs."""
+    table = pd.read_csv(args.table, keep_default_na=False, dtype={"videoid": str})
+    k, n = map(int, args.shard.split("/"))
+    videoids = [v for i, v in enumerate(sorted(set(table["videoid"]))) if i % n == k]
+    todo = [v for v in videoids if not os.path.exists(latent_file(args, v))]
+    print(f"{len(videoids)} videos in shard {k}/{n}, {len(videoids) - len(todo)} already encoded, {len(todo)} to do")
+    if not todo:
+        return
+    os.makedirs(os.path.dirname(latent_file(args, todo[0])), exist_ok=True)
+
+    # Only the VAE (the one load_pipeline uses), in float32 as in training.
+    vae = AutoencoderKL.from_pretrained(MODEL_ID, subfolder="vae", dtype=torch.float32).to("cuda").eval()
+    loader = torch.utils.data.DataLoader(ClipDataset(args, todo), batch_size=None, num_workers=args.workers)
+    for videoid, video in tqdm(loader, total=len(todo)):
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+            dist = vae.encode(video.cuda()).latent_dist  # the 16 frames as a batch: [frames, 3, size, size]
+        moments = torch.stack([dist.mean, dist.std]).transpose(1, 2)  # [2, frames, 4, h, w] -> [2, 4, frames, h, w]
+        file = latent_file(args, videoid)
+        with open(file + ".tmp", "wb") as f:  # written whole, then renamed: a stopped run leaves no broken file
+            np.save(f, moments.half().cpu().numpy())
+        os.replace(file + ".tmp", file)
+
+
+class ClipDataset(torch.utils.data.Dataset):
+    """(videoid, clip in [-1, 1] as [frames, 3, size, size]) for `latents`: the decoding runs in the DataLoader workers."""
+
+    def __init__(self, args, videoids):
+        self.args, self.videoids = args, videoids
+
+    def __len__(self):
+        return len(self.videoids)
+
+    def __getitem__(self, i):
+        clip = read_clip(clip_file(self.args, self.videoids[i]))
+        return self.videoids[i], square(clip, self.args.size, crop=True) * 2 - 1
+
+
 class FineTuneDataset(torch.utils.data.Dataset):
-    """The dataset of the fine-tuning. A sample is (video in [-1, 1] as [3, frames, size, size], token ids).
+    """The dataset of the fine-tuning. A sample is (video in [-1, 1] as [3, frames, size, size], token ids), or with
+    --latents (the VAE latents of `latent_file`, token ids).
     Nothing here is random, so the number of decoding workers cannot change the result."""
 
     def __init__(self, args, tokenizer):
@@ -545,6 +598,8 @@ class FineTuneDataset(torch.utils.data.Dataset):
         return len(self.videoids)
 
     def __getitem__(self, i):
+        if self.args.latents:
+            return torch.from_numpy(np.load(latent_file(self.args, self.videoids[i]))), tokenize(self.tokenizer, self.captions[i])
         # Center crop and resize; the [0, 1] pixels become [-1, 1], which is what the VAE takes.
         clip = read_clip(clip_file(self.args, self.videoids[i]))
         video = square(clip, self.args.size, crop=True).permute(1, 0, 2, 3) * 2 - 1  # [3, frames, size, size]
@@ -553,24 +608,31 @@ class FineTuneDataset(torch.utils.data.Dataset):
 
 class AnimateDiffForTraining(torch.nn.Module):
     """The three networks of AnimateDiff as one module, so that they move to the GPU together. Only the UNet trains.
-    forward() returns the diffusion loss of a batch."""
+    forward() returns the diffusion loss of a batch. use_vae=False (train --latents): the batches are precomputed
+    latents, and the VAE stays out of the module, so it does not take GPU memory."""
 
-    def __init__(self, pipe):
+    def __init__(self, pipe, use_vae=True):
         super().__init__()
-        self.unet, self.text_encoder, self.vae = pipe.unet, pipe.text_encoder, pipe.vae
+        self.unet, self.text_encoder = pipe.unet, pipe.text_encoder
+        self.vae = pipe.vae if use_vae else None
+        self.scaling_factor = pipe.vae.config.scaling_factor
         # The noise schedule AnimateDiff was trained with (and that sampler.py generates with).
         self.noise_scheduler = DDPMScheduler.from_pretrained(MODEL_ID, subfolder="scheduler", beta_schedule="linear",
                                                              clip_sample=False)
 
     def forward(self, video, tokens):
-        batch, _, frames = video.shape[:3]
-
         # 1. Video -> latents, frame by frame, and caption -> text embeddings, one copy per frame as the UNet expects.
         #    The VAE and CLIP are frozen, so no gradient is needed here.
         with torch.no_grad():
-            pixels = video.transpose(1, 2).flatten(0, 1)  # [batch * frames, 3, size, size]
-            latents = self.vae.encode(pixels).latent_dist.sample() * self.vae.config.scaling_factor
-            latents = latents.unflatten(0, (batch, frames)).transpose(1, 2)  # [batch, 4, frames, h, w]
+            if self.vae is None:  # precomputed: [batch, 2, 4, frames, h, w], the mean and std of the VAE's distribution
+                mean, std = video.float().unbind(1)
+                latents = (mean + std * torch.randn_like(mean)) * self.scaling_factor  # what latent_dist.sample() does
+                batch, _, frames = latents.shape[:3]
+            else:
+                batch, _, frames = video.shape[:3]
+                pixels = video.transpose(1, 2).flatten(0, 1)  # [batch * frames, 3, size, size]
+                latents = self.vae.encode(pixels).latent_dist.sample() * self.scaling_factor
+                latents = latents.unflatten(0, (batch, frames)).transpose(1, 2)  # [batch, 4, frames, h, w]
             text = self.text_encoder(tokens)[0].repeat_interleave(frames, dim=0)
 
         # 2. Add noise, at a random timestep per video.
@@ -579,9 +641,10 @@ class AnimateDiffForTraining(torch.nn.Module):
         noisy = self.noise_scheduler.add_noise(latents, noise, t)
 
         # 3. The diffusion loss: the UNet (image layers and motion modules) predicts the noise.
-        #    Every UNet block is recomputed in the backward pass instead of keeping its activations in memory
-        #    (diffusers' enable_gradient_checkpointing leaves out the motion modules, and that needs far more memory).
-        with checkpointed_blocks(self.unet):
+        #    Every layer of the UNet is recomputed in the backward pass instead of keeping its activations in memory
+        #    (diffusers' enable_gradient_checkpointing leaves out the motion modules, and that needs far more memory;
+        #    recomputing whole blocks instead of single layers does not fit at 512x512).
+        with checkpointed_layers(self.unet):
             prediction = self.unet(noisy, t, encoder_hidden_states=text).sample
         return F.mse_loss(prediction.float(), noise.float())
 
@@ -598,7 +661,9 @@ def run_train(args):
     # One process per GPU; float16 where it is safe, for memory. gradient_as_bucket_view: on several GPUs, without it
     # PyTorch keeps a second copy of all the gradients for synchronizing them (6 GB).
     # data_seed: the order of the rows in each epoch depends only on --seed and the epoch number.
-    accelerator = Accelerator(mixed_precision="fp16",
+    # gradient_accumulation_steps: one weight update every --grad-accum batches (their gradients are summed first), so
+    # that an update still sees batch-size x GPUs x grad-accum videos when fewer fit on a GPU (512x512: one).
+    accelerator = Accelerator(mixed_precision="fp16", gradient_accumulation_steps=args.grad_accum,
                               dataloader_config=DataLoaderConfiguration(use_seedable_sampler=True, data_seed=args.seed),
                               kwargs_handlers=[DistributedDataParallelKwargs(gradient_as_bucket_view=True)])
     # REPRODUCIBILITY: the same --seed gives the same weights. device_specific: every GPU draws different noise (from
@@ -620,8 +685,9 @@ def run_train(args):
         with open(os.path.join(args.out, "settings.json")) as file:
             saved = json.load(file)
         current = {**vars(args), "gpus": accelerator.num_processes}
-        for key in ["batch_size", "lr", "size", "null_prompt", "seed", "gpus"]:
-            if saved[key] != current[key]:
+        before = {"grad_accum": 1, "latents": False}  # runs made before these options existed
+        for key in ["batch_size", "grad_accum", "lr", "size", "null_prompt", "seed", "gpus", "latents"]:
+            if saved.get(key, before.get(key)) != current[key]:
                 raise SystemExit(f"--resume: {key} is {current[key]}, but this run used {saved[key]}")
         args.table = os.path.join(args.out, "finetune.csv")  # the table of this run, even if `build` ran again since
         accelerator.print(f"continuing from {args.out}/epoch_{last_epoch}")
@@ -638,7 +704,13 @@ def run_train(args):
     for network in [pipe.text_encoder, pipe.vae]:
         network.requires_grad_(False).eval()
 
-    model = AnimateDiffForTraining(pipe)
+    if args.latents:  # every video of the table must have been encoded at this size by `latents`
+        videoids = set(pd.read_csv(args.table, keep_default_na=False, dtype={"videoid": str})["videoid"])
+        missing = [v for v in videoids if not os.path.exists(latent_file(args, v))]
+        if missing:
+            raise SystemExit(f"--latents: {len(missing)} of the {len(videoids)} videos have no latents in "
+                             f"{os.path.dirname(latent_file(args, missing[0]))}: run `finetune.py latents --size {args.size}`")
+    model = AnimateDiffForTraining(pipe, use_vae=not args.latents)
     # AdamW with 8-bit statistics. Normal AdamW keeps two extra copies of the 1.3 billion UNet parameters (10 GB): with
     # the weights and the gradients, that alone would nearly fill a 24 GB GPU.
     optimizer = bnb.optim.AdamW8bit(pipe.unet.parameters(), lr=args.lr)
@@ -647,7 +719,8 @@ def run_train(args):
     loader = torch.utils.data.DataLoader(dataset, batch_size=args.batch_size, shuffle=True, drop_last=True,
                                          num_workers=args.workers, persistent_workers=args.workers > 0)
     model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
-    accelerator.print(f"{len(dataset)} rows, {len(loader)} steps per epoch on {accelerator.num_processes} GPU(s), "
+    accelerator.print(f"{len(dataset)} rows, {len(loader)} steps per epoch on {accelerator.num_processes} GPU(s) "
+                      f"({args.batch_size * accelerator.num_processes * args.grad_accum} videos per weight update), "
                       f"{sum(p.numel() for p in optimizer.param_groups[0]['params']) / 1e6:.0f} M trained parameters")
     empty_prompt = tokenize(pipe.tokenizer, "").to(accelerator.device)
 
@@ -703,12 +776,18 @@ def run_train(args):
         for video, tokens in bar:
             # Sometimes train on the empty prompt, as AnimateDiff did: classifier-free guidance needs it.
             tokens[torch.rand(len(tokens), device=tokens.device) < args.null_prompt] = empty_prompt
-            loss = model(video, tokens)
-            accelerator.backward(loss)
-            accelerator.clip_grad_norm_(model.parameters(), 1.0)  # as in AnimateDiff's training
-            optimizer.step()
-            optimizer.zero_grad()
-            step += 1
+            # With --grad-accum k, accumulate() skips the synchronization of the GPUs and optimizer.step() /
+            # zero_grad() do nothing for k - 1 batches; backward() divides the loss by k, so the update uses the mean
+            # gradient of the k batches. The last update of an epoch may have fewer batches (accelerate updates at the
+            # end of the data). With k = 1 this is the same training as before the option existed.
+            with accelerator.accumulate(model):
+                loss = model(video, tokens)
+                accelerator.backward(loss)
+                if accelerator.sync_gradients:
+                    accelerator.clip_grad_norm_(model.parameters(), 1.0)  # as in AnimateDiff's training
+                optimizer.step()
+                optimizer.zero_grad()
+            step += 1  # batches, not weight updates
             bar.set_postfix(loss=f"{loss.item():.4f}")
             if step == args.max_steps:
                 break
@@ -775,18 +854,27 @@ def main():
     t.add_argument("--resume", action="store_true", help="continue the run in --out from its latest checkpoint")
     t.add_argument("--epochs", type=int, default=15, help="total epochs of the run, also with --resume")
     t.add_argument("--save-every", type=int, default=1, help="save a checkpoint every this many epochs")
-    t.add_argument("--max-steps", type=int, default=None, help="stop after this many steps (for a short test run)")
-    t.add_argument("--batch-size", type=int, default=2, help="videos per GPU (3 does not fit in 24 GB)")
+    t.add_argument("--max-steps", type=int, default=None, help="stop after this many batches (for a short test run)")
+    t.add_argument("--batch-size", type=int, default=2, help="videos per GPU (256x256: 3 does not fit in 24 GB; 512x512: 1)")
+    t.add_argument("--grad-accum", type=int, default=1,
+                   help="batches whose gradients are summed for one weight update (512x512: 2, to keep 8 videos per update)")
+    t.add_argument("--latents", action="store_true", help="train on the latents of `latents` (same --size) instead of the videos")
     t.add_argument("--lr", type=float, default=1e-5, help="learning rate of the UNet")
     t.add_argument("--size", type=int, default=256, help="videos are center-cropped and resized to this (AnimateDiff: 256)")
     t.add_argument("--null-prompt", type=float, default=0.1, help="share of the samples trained on the empty prompt")
     t.add_argument("--workers", type=int, default=8, help="processes decoding the videos, per GPU")
     t.add_argument("--seed", type=int, default=0, help="the same seed, GPUs and settings give the same weights")
 
+    lt = sub.add_parser("latents", help="encode every video of the table once with the VAE, for `train --latents`")
+    lt.add_argument("--table", default="data/finetune_v2/finetune.csv", help="the table written by `build`")
+    lt.add_argument("--size", type=int, default=256, help="the --size of the training")
+    lt.add_argument("--shard", default="0/1", help="K/N: this process encodes every N-th video from video K (one per GPU)")
+    lt.add_argument("--workers", type=int, default=8, help="processes decoding the videos")
+
     args = parser.parse_args()
     {"select": run_select, "prepare-openvid": run_prepare_openvid, "prepare-ucf101": run_prepare_ucf101,
      "select-reference": run_select_reference, "choose": run_choose, "caption-ucf101": run_caption_ucf101,
-     "build": run_build, "train": run_train}[args.command](args)
+     "build": run_build, "latents": run_latents, "train": run_train}[args.command](args)
 
 
 if __name__ == "__main__":

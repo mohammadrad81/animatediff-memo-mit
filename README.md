@@ -1029,7 +1029,7 @@ LAION images, not WebVid-10M, so training them on WebVid can also change what th
 measure that, compare the fine-tuned and original models on prompts that are not memorized.
 
 Settings as in AnimateDiff's training ([config](https://github.com/guoyww/AnimateDiff/blob/main/configs/training/v1/training.yaml)):
-16 frames, every 4th frame, 256×256 center crop, linear noise schedule, 10% empty prompts, gradient clipping at 1.
+16 frames, every 4th frame, 256×256 center crop (512×512 is an option, see "Training at 512×512" after step 6), linear noise schedule, 10% empty prompts, gradient clipping at 1.
 What differs, and why:
 
 | | AnimateDiff | here | why |
@@ -1115,8 +1115,8 @@ nohup accelerate launch --multi_gpu --num_processes 4 --mixed_precision fp16 \
     >> outputs/finetune.log 2>&1 &
 ```
 
-It uses the table saved in `--out`, and refuses a different `--batch-size`, `--lr`, `--size`, `--null-prompt`, `--seed` or
-number of GPUs, because that would not continue the same training.
+It uses the table saved in `--out`, and refuses a different `--batch-size`, `--grad-accum`, `--lr`, `--size`, `--null-prompt`, `--seed`,
+`--latents` or number of GPUs, because that would not continue the same training.
 
 To start a new training from a model instead, use `--model` and a new folder. The optimizer's statistics and the order of
 the rows start over, and the epochs count from 1:
@@ -1130,14 +1130,16 @@ accelerate launch --multi_gpu --num_processes 4 --mixed_precision fp16 finetune.
 | `--epochs` | 15 | total passes over all the rows of the table (32550 in the second run), also with `--resume` |
 | `--table` | `data/finetune_v2/finetune.csv` | the table of `build` (first run: `data/webvid/finetune/finetune.csv`) |
 | `--out` | `outputs/finetune_v2` | folder of the checkpoints and the final model |
-| `--batch-size` | 2 | videos per GPU; 3 does not fit in 24 GB (peak with 2: 20.4 GB) |
+| `--batch-size` | 2 | videos per GPU; 3 does not fit in 24 GB (peak with 2: 20.4 GB). At `--size 512`: 1 |
+| `--grad-accum` | 1 | batches added up per weight update: videos per update = GPUs × `--batch-size` × `--grad-accum` |
+| `--latents` | off | train on the latents of `finetune.py latents` instead of encoding the videos with the VAE at every step (see "Training at 512×512") |
 | `--lr` | 1e-5 | learning rate of the UNet |
 | `--size` | 256 | video size in training |
 | `--null-prompt` | 0.1 | share of samples trained on the empty prompt |
 | `--save-every` | 1 | save a checkpoint every this many epochs |
 | `--resume` | off | continue the run in `--out` from its latest checkpoint |
 | `--model` | original AnimateDiff | start a new training from a saved model |
-| `--max-steps` | none | stop early, for a test |
+| `--max-steps` | none | stop early after this many batches (not weight updates), for a test |
 | `--seed` | 0 | the same seed and settings give the same weights (see Reproducibility below) |
 
 **5. Measure what was memorized** (`memorization_eval.py`). Each caption is generated once, for two groups: the memorized
@@ -1589,6 +1591,45 @@ nohup accelerate launch --multi_gpu --num_processes 4 --mixed_precision fp16 \
 A complete model is saved after every epoch (`outputs/finetune_v2/epoch_<n>/`, loadable with `main.py --model`), and
 `--resume` continues as in step 4.
 
+**Training at 512×512** (`outputs/finetune_v2_512`, the same table). SD v1.4's last training stages were at 512 and
+AnimateDiff generates at 512 by default, so a model fine-tuned at 512 can be evaluated at the size the methods were tuned
+on. The clips are upscaled from their source size (WebVid mostly 596×336, UCF-101 320×240; OpenVid-1k is 1280×720 or
+more) and center-cropped. Three things make it fit in 24 GB:
+
+- every layer of the UNet (each ResNet, transformer, motion module, down- and upsampler) is recomputed in the backward
+  pass instead of keeping its activations (`checkpointed_layers` in `sampler.py`; this is now always on, also at 256,
+  and gives the same gradients as recomputing whole blocks);
+- 1 video per GPU, and `--grad-accum 2` adds up two batches per weight update, so an update still has 8 videos;
+- `--latents`: the VAE encodes every video once before training, so the VAE is not on the GPU during training and the
+  videos are not decoded at every step.
+
+First encode the videos (about 1 h 40 min on 4 GPUs; 24900 files, 24 GB in `data/finetune_v2/latents_512/`). Each file
+holds the mean and the standard deviation of the VAE's distribution for the 16 frames, and training draws a new sample
+from them every time, as `latent_dist.sample()` did. It can be stopped and started again; finished videos are skipped:
+
+```bash
+for k in 0 1 2 3; do
+  CUDA_VISIBLE_DEVICES=$k nohup python finetune.py latents --size 512 --shard $k/4 > outputs/latents_512_$k.log 2>&1 &
+done
+```
+
+Then train (training refuses to start if a latent file is missing):
+
+```bash
+nohup accelerate launch --multi_gpu --num_processes 4 --num_machines 1 --dynamo_backend no --mixed_precision fp16 \
+    finetune.py train --out outputs/finetune_v2_512 --size 512 --batch-size 1 --grad-accum 2 --latents --epochs 15 --seed 0 \
+    > outputs/finetune_v2_512.log 2>&1 &
+```
+
+Measured (2026-12-11, 4× A5000): 23.5 GB peak memory per GPU (of 24), the same when saving and resuming a checkpoint.
+That leaves under 0.5 GB, so `finetune.py` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (without it a 1 GB
+request failed once at batch 3, and PyTorch only got through by emptying its cache). About 2.8 s per batch, 8137 batches per epoch: about **6 h 20 min per epoch and 4 days for 15 epochs**. Checkpoints are
+as large as at 256 (7.4 GB each). The progress bar counts batches, not weight updates. Evaluate this model at 512×512
+(`--height 512 --width 512` in steps 7–9).
+
+`finetune.py latents` options: `--size` (256; use the size of `train`), `--table` (`data/finetune_v2/finetune.csv`),
+`--shard k/n`, `--workers` (8, decoding processes).
+
 **7. Memorization** (as steps 5–6). The sheet has the 300 memorized videos and as many background videos of each source
 (200 WebVid, 50 OpenVid-1k, 50 UCF-101). The 200 WebVid background captions are those of the first run's sheet
 (`--reuse`), so the WebVid part of both sheets is the same 400 captions:
@@ -1683,7 +1724,8 @@ The result does change with:
 
 | what | why |
 |---|---|
-| another number of GPUs or `--batch-size` | the batches are different |
+| another number of GPUs, `--batch-size` or `--grad-accum` | the batches are different |
+| `--latents` or not | the same training, but the random numbers are drawn in another order |
 | another table | see below |
 | any other option (`--lr`, `--size`, ...) | a different training |
 | another version of the code or of the packages (`requirements.txt`), or another GPU model or driver | floating-point results can differ; only the same setup was tested |
@@ -1711,14 +1753,14 @@ saves in its `--out` folder:
 |---|---|
 | `sscd.py` | the SSCD copy-detection network (ResNet-50 + GeM), for the official `sscd_disc_mixup` weights; used by `webvid.py gsscd` |
 | `i3d.py` | the I3D network (Inception-I3D, RGB), for the Kinetics-400 weights of DeepMind's model converted to PyTorch |
-| `finetune.py` | artificial memorization (section 10): unpacks OpenVid-1k and UCF-101, chooses the samples and the FVD reference, captions the UCF-101 clips, assigns the copies, and fine-tunes the UNet (CLIP and the VAE stay frozen) |
+| `finetune.py` | artificial memorization (section 10): unpacks OpenVid-1k and UCF-101, chooses the samples and the FVD reference, captions the UCF-101 clips, assigns the copies, encodes the videos once with the VAE (`latents`, for 512×512), and fine-tunes the UNet (CLIP and the VAE stay frozen) |
 | `video_sources.py` | the three video sources of section 10 (WebVid-10M, OpenVid-1k, UCF-101): how their videos are named and where their files are, UCF-101's action types and official split |
 | `memorization_eval.py` | measures the artificial memorization (section 10): the captions of the memorized samples and as many background samples, then GSSCD and OFS-k of the generated videos, figures of the results, the comparison with the original model, and the comparison of the mitigation methods |
 | `quality_eval.py` | video quality of the same videos (section 10, step 8): FVD against real WebVid clips and ViCLIP similarity to the caption, for no mitigation, each mitigation method and the original model |
 | `method_comparison.py` | all the methods on memorization and quality together (section 10, step 9): spider plots, trade-off plots, a summary scatter, content against motion, and a scorecard |
 | `webvid.py` | WebVid-10M: metadata, video download, I3D features, duplication ranking, the prompt sheet and GSSCD of generated videos (section 8) |
 | `main.py` | command line (`generate`, `attention`, `guard`, `soften`, `clip`, `noise`, `sail`, `batch`, `compare`); `experiment()` builds the normal / guard / soften / clip / noise / sail setup that all commands share |
-| `sampler.py` | loads AnimateDiff and runs the denoising loop for one prompt or a batch of prompts: normal CFG (2 streams) or GUARD / soften with repulsion (3 streams); `embed_prompts` builds the text embeddings, including the `clip` mitigation; `adjust_noise` is the `noise` experiment, `sail` the `sail` experiment, `guidance_vjp` the memory-saving gradient both use |
+| `sampler.py` | loads AnimateDiff and runs the denoising loop for one prompt or a batch of prompts: normal CFG (2 streams) or GUARD / soften with repulsion (3 streams); `embed_prompts` builds the text embeddings, including the `clip` mitigation; `adjust_noise` is the `noise` experiment, `sail` the `sail` experiment, `guidance_vjp` the memory-saving gradient both use; `checkpointed_blocks` / `checkpointed_layers` recompute the UNet's blocks / layers in the backward pass (sampling / fine-tuning) |
 | `attention.py` | the attention processor put in every layer: `spike_scores` / `find_spikes` (detector), `Processor.attenuated` (GUARD, with the spikes per frame or over the frames of a video), `Processor.softened` (temperature), `Processor.recorded` (stores maps for plots), `select_layers` (layer choice for `soften`) |
 | `plots.py` | all figures and the text summaries; `memorization_signals` / `plot_memorization_signals` for section 9 |
 

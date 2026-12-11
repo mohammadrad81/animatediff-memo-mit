@@ -3,6 +3,7 @@
 import contextlib
 import functools
 import math
+import warnings
 
 import torch
 from diffusers import AnimateDiffPipeline, DDIMScheduler, MotionAdapter
@@ -11,15 +12,17 @@ from tqdm import tqdm
 
 MODEL_ID = "CompVis/stable-diffusion-v1-4"
 MOTION_ADAPTER_ID = "guoyww/animatediff-motion-adapter-v1-4"
+# diffusers still passes this argument to huggingface_hub, which ignores it now: the warning is harmless.
+warnings.filterwarnings("ignore", message=".*local_dir_use_symlinks.*")
 
 
 def load_pipeline(device="cuda", dtype=torch.float16, model=None):
     """model: folder of a model saved by finetune.py; None = the original AnimateDiff."""
     if model:
-        pipe = AnimateDiffPipeline.from_pretrained(model, torch_dtype=dtype)
+        pipe = AnimateDiffPipeline.from_pretrained(model, dtype=dtype)
     else:
-        adapter = MotionAdapter.from_pretrained(MOTION_ADAPTER_ID, torch_dtype=dtype)
-        pipe = AnimateDiffPipeline.from_pretrained(MODEL_ID, motion_adapter=adapter, torch_dtype=dtype)
+        adapter = MotionAdapter.from_pretrained(MOTION_ADAPTER_ID, dtype=dtype)
+        pipe = AnimateDiffPipeline.from_pretrained(MODEL_ID, motion_adapter=adapter, dtype=dtype)
     # DDIM, as in the GUARD code; AnimateDiff was trained with a "linear" beta schedule.
     pipe.scheduler = DDIMScheduler.from_pretrained(
         MODEL_ID, subfolder="scheduler", beta_schedule="linear", clip_sample=False,
@@ -134,6 +137,25 @@ def checkpointed_blocks(unet):
     finally:
         for b in blocks:
             del b.forward  # back to the class's own forward
+
+
+@contextlib.contextmanager
+def checkpointed_layers(unet):
+    """Like checkpointed_blocks, but every layer of a block on its own: each ResNet, transformer (spatial and cross
+    attention), motion module and down- or upsampler. The backward pass then holds the activations of one layer at a
+    time instead of those of a whole block (an up block at 64x64 has 3 of each). The same layers are recomputed, once
+    each. Needed to fine-tune at 512x512 on 24 GB (finetune.py)."""
+    layers = []
+    for b in [*unet.down_blocks, unet.mid_block, *unet.up_blocks]:
+        for name in ["resnets", "attentions", "motion_modules", "downsamplers", "upsamplers"]:
+            layers += list(getattr(b, name, None) or [])
+    for layer in layers:
+        layer.forward = functools.partial(checkpoint, layer.forward, use_reentrant=False)
+    try:
+        yield
+    finally:
+        for layer in layers:
+            del layer.forward  # back to the class's own forward
 
 
 def adjust_noise(pipe, x, t, e_null, e_prompt, ctrl):
