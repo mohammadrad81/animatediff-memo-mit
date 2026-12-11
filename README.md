@@ -9,7 +9,7 @@ and adds motion modules trained on video. This project lets you:
 - **compare** memorized and normal prompts with signals from the literature (`compare`);
 - **try mitigation methods** adapted from text-to-image papers, plus our own idea, one command each;
 - **run them all on a sheet of prompts** to compare them on equal terms (`batch`).
-- **make the model memorize chosen videos on purpose**, with a known number of duplicates, to have memorized samples of every strength to test on (`finetune.py`, section 10).
+- **make the model memorize chosen videos on purpose**, with a known number of duplicates, to have memorized samples of every strength to test on (`finetune.py`, section 10; WebVid-10M, OpenVid-1k and UCF-101 videos).
 
 Model: `CompVis/stable-diffusion-v1-4` + motion adapter `guoyww/animatediff-motion-adapter-v1-4`.
 
@@ -941,29 +941,77 @@ attention is a sum over tokens, and it is only meaningful as an average over the
 The model's natural memorization is rare and its strength is unknown. Here its whole UNet is fine-tuned on a
 dataset in which some videos are duplicated, so you know which videos should be memorized and how strongly.
 
-#### The dataset
+There are two fine-tunings:
 
-Every video, every caption and every download link appears only once in the table `finetune.csv`, across both roles;
-the duplication is its `copies` column. These are the default numbers; all of them can be changed (see below).
-
-| role | samples | copies | why |
+| | data | model | evaluated in |
 |---|---|---|---|
-| `background` | 23000 | 1 | random WebVid-10M videos: keep the model on the training distribution; also the "no duplicates" control |
-| `memorized` | 200 | 2, 3, 4, 5, 6, ... 51 (4 videos each) | the spectrum of memorization: 50 levels, the first 50 natural numbers starting from 2 |
+| **first** (2026-11) | WebVid-10M only: 23000 background + 200 memorized, 10 epochs | `outputs/finetune` | `outputs/finetune_eval*`, steps 5–9 below |
+| **second** (2026-12) | WebVid-10M, OpenVid-1k and UCF-101: 24600 background + 300 memorized, 15 epochs; FVD against videos never trained on | `outputs/finetune_v2` | `outputs/finetune_v2_eval*`, "The second fine-tuning, step by step" below |
 
-One epoch is 23000 + 4 × (2 + 3 + 4 + ... + 51) = **28300 rows**.
-To try another spectrum, change `duplication_frequencies()` in `finetune.py`.
+#### The dataset (second fine-tuning)
 
-How the samples are chosen, and why:
+Every video, every caption and every link appears only once in the table `finetune.csv`, across all roles and sources;
+the duplication is its `copies` column.
+
+| role | WebVid-10M | OpenVid-1k | UCF-101 | total | copies |
+|---|---|---|---|---|---|
+| `background` | 23000 | 800 | 800 | 24600 | 1: they keep the model on the training distribution; also the "no duplicates" control |
+| `memorized` | 200 | 50 | 50 | 300 | 2, 3, 4, ..., 51: **6 videos per number of copies** (4 WebVid + 1 OpenVid + 1 UCF-101) |
+| FVD reference (not trained on) | 2048 | 100 | 100 | 2248 | 0: real videos the fine-tuning never sees, for FVD (step 8) |
+
+One epoch is 24600 + 6 × (2 + 3 + 4 + ... + 51) = **32550 rows**. To try another spectrum, change
+`duplication_frequencies()` in `finetune.py`.
+
+**The WebVid part is the first fine-tuning's table, unchanged**: the same 23000 background videos and the same 200
+memorized videos with the same copies (4 per number of copies). It is copied from `outputs/finetune/finetune.csv` rather
+than drawn again, because links keep dying. How it was drawn:
 
 - **Background: drawn at random from the metadata of all 10.7M videos, not from the videos already downloaded.**
   `webvid.py download` starts with the most repeated captions, so the downloaded videos are not representative:
   the caption of the median downloaded video is used by 44 videos, that of the median WebVid video by 1 (itself). The draw shuffles
   the videos and then keeps the first video of each caption, so frequent captions stay more likely than rare ones.
-  `build` prints the duration and caption length of the background next to those of all of WebVid, to compare.
 - **Memorized: only captions no other WebVid video has** (54% of the videos), so a caption points to exactly one video.
   Which video gets how many copies is random. Near-duplicates under another caption cannot be excluded, because
   that would need all 10.7M videos.
+- **FVD reference: 2048 more random videos** (`select-reference`), drawn the same way, with no video, caption or link of
+  the fine-tuning table or of the first run's candidates.
+
+**OpenVid-1k** ([finetrainers/OpenVid-1k-split](https://huggingface.co/datasets/finetrainers/OpenVid-1k-split), the file
+`dataset_0000.tar`): 1000 clips of [OpenVid-1M](https://huggingface.co/datasets/nkp37/OpenVid-1M), chosen by its makers
+for high aesthetic and motion scores (80–240 frames each), with OpenVid's own captions. These are long (median 106 words),
+so CLIP reads only their first 77 tokens; `build` checks that the captions still differ there. The clips are cut from
+878 YouTube videos, and clips of the same YouTube video show the same scene or person. So:
+
+- the 50 memorized and 100 reference clips are each **the only clip of their YouTube video** (796 YouTube videos have one
+  clip): nothing else in the data comes from the same footage;
+- the 800 background clips take one clip of every remaining YouTube video first, then a second one, and so on, so that
+  few of them share a YouTube video (with 1000 clips for 950 places, some must).
+
+Which clip gets which role is random (`choose --seed`). Their frame rates are 24–30 fps (one is 60); all are full clips.
+
+**UCF-101** ([UCF101.rar](https://www.crcv.ucf.edu/data/UCF101.php)): 13320 clips of 101 action classes, 320×240, 25 fps.
+Every class has 25 **groups**, and the 4–7 clips of a group are cut from **one YouTube video** (same person, place and
+camera). The groups are not a kind of motion: the motion is the class, and the classes form five action types
+(Sports 50 classes, Human-Object Interaction 20, Body-Motion Only 16, Playing Musical Instruments 10, Human-Human
+Interaction 5, as in Fig. 5 of the [UCF-101 paper](https://arxiv.org/abs/1212.0402); `UCF_TYPES` in `video_sources.py`).
+So the clips are chosen by class, never two from one group, and with the groups of the **official split 1**
+(`testlist01.txt`: groups 1–7 are its test set):
+
+| role | clips | from | how |
+|---|---|---|---|
+| `memorized` | 50 | training groups 8–25 | one clip in each of 50 classes; the classes spread over the action types in proportion to their size: Sports 25, Human-Object 10, Body-Motion 8, Instruments 5, Human-Human 2 |
+| `background` | 800 | training groups 8–25 | the same number from every class (101 × 7 + 93: 93 random classes get 8), each from a group of its own, never the group of a memorized clip |
+| FVD reference | 100 | test groups 1–7 | one clip in each of 100 random classes |
+
+Only full clips (at least 61 frames) are used, so all three sources are read the same way (16 frames, every 4th).
+
+**UCF-101 has no captions**, only class names, and a caption must point to one video. Every chosen clip is therefore
+captioned by a vision-language model, [Qwen2.5-VL-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct)
+(fixed to one version), from the 16 frames the fine-tuning reads, with the class name as a hint: one sentence of 10–25
+words in the style of a stock-footage caption (`CAPTION_PROMPT` in `finetune.py`). For example, for
+`v_ApplyEyeMakeup_g05_c04`: "A woman with long dark hair and a black top applies eye makeup using a brush against a plain
+white background." The clips of a class are captioned one after another; a caption that another clip of the class
+already has is drawn again (sampled) until it is new.
 
 #### The fine-tuning
 
@@ -1000,6 +1048,10 @@ export HF_HOME=/storage/Rad/hf_cache
 source /storage/Rad/venv_cu126/bin/activate
 ```
 
+Steps 1–9 below are **the first fine-tuning** (WebVid only), as it was run. For the second one, the data steps are
+different and every command takes the `_v2` folders: see "The second fine-tuning, step by step" after step 9. Steps 3–4
+(training), the metrics and the figures work the same way for both.
+
 **1. Draw 25000 random candidates** (more than needed: about 7% of the links are dead), and **download them** (about 56 GB).
 The download can be stopped and started again:
 
@@ -1008,36 +1060,11 @@ python finetune.py select
 python webvid.py download --ids-from data/webvid/finetune/candidates.csv --per-caption 0
 ```
 
-**2. Build the table.** This keeps the first videos that can be read and assigns the copies:
-
-```bash
-python finetune.py build
-```
-
-It writes, in `data/webvid/finetune/`:
-
-| file | content |
-|---|---|
-| `finetune.csv` | what is trained on: `videoid, contentUrl, caption, copies, role` |
-| `memorized_prompts.csv` | a sheet for `main.py batch` with the 200 memorized videos: `index, caption, copies` |
-
-If it says there are too few samples, run `select --candidates 30000` (the first 25000 stay the same) and download again.
-
-To choose the numbers:
-
-```bash
-python finetune.py select --candidates 30000
-python finetune.py build --background 25000 --memorized 300 --per-level 4
-```
-
-| option | default | meaning |
-|---|---|---|
-| `select --candidates` | 25000 | videos to draw and download. Both roles come from these, so it must be more than `--background` + `--memorized`, plus about 7% for dead links |
-| `build --background` | 23000 | samples with one copy |
-| `build --memorized` | 200 | samples to memorize. If this is not a multiple of `--per-level`, the last level has fewer videos |
-| `build --per-level` | 4 | memorized samples for each number of copies |
-
-More memorized samples also means more levels, so a higher largest number of copies: `--memorized 300` gives 2 to 76.
+**2. Build the table.** The first run's `build` kept the first 23000 + 200 candidates that could be read, gave the 200
+memorized ones their copies (4 per number of copies, 2 to 51) and wrote `data/webvid/finetune/finetune.csv`
+(`videoid, contentUrl, caption, copies, role`), the table of `outputs/finetune` (a copy of it is saved there). `build`
+now makes the table of the second fine-tuning, starting from that one (see "The second fine-tuning, step by step"), so
+this step cannot be run again as it was; the first table is kept in both places.
 
 **3. Try a few steps first**, to see that it runs (a few minutes, with loading and saving):
 
@@ -1051,7 +1078,7 @@ close the terminal or the SSH connection drops:
 
 ```bash
 nohup accelerate launch --multi_gpu --num_processes 4 --mixed_precision fp16 \
-    finetune.py train --out outputs/finetune --epochs 10 --seed 0 \
+    finetune.py train --table data/webvid/finetune/finetune.csv --out outputs/finetune --epochs 10 --seed 0 \
     > outputs/finetune.log 2>&1 &
 ```
 
@@ -1068,12 +1095,13 @@ pkill -f "finetune.py train"                     # stop it: what came after the 
 A new run refuses an `--out` folder that already has checkpoints, so it cannot overwrite them. The log is not protected:
 `>` replaces the file, so use a new log name for each run, or `>>` to add to it (as in the `--resume` command below).
 
-On one GPU, use `python finetune.py train ...` instead of `accelerate launch ... finetune.py train ...`. The progress bar shows the loss. With 4 GPUs (8 videos per step) and the default numbers, an epoch is 3537 steps.
-In the run of `outputs/finetune` (4 GPUs, the default numbers), a step took about 2.8 s, so every epoch took about 2 h 42 min and the 10 epochs about 27 hours (plus saving the checkpoints).
+On one GPU, use `python finetune.py train ...` instead of `accelerate launch ... finetune.py train ...`. The progress bar shows the loss. With 4 GPUs (8 videos per step), an epoch is 3537 steps in the first run (28300 rows) and 4068 in the second (32550 rows).
+In the run of `outputs/finetune` (4 GPUs, the default numbers), a step took about 2.8 s, so every epoch took about 2 h 42 min and the 10 epochs about 27 hours (plus saving the checkpoints). In a 20-step test of
+the second run (2026-12-10), a step took 2.73 s: about 3 h 05 min per epoch, and about 46 hours for its 15 epochs.
 Check the real speed in step 3: decoding many more videos from the network drive can make it slower.
 
 A checkpoint is saved after every epoch in `outputs/finetune/epoch_<n>/` (7.4 GB: the 5.1 GB model and 2.3 GB to continue
-training; about 74 GB for 10 epochs) and the model at the end in `outputs/finetune/final/` (5.1 GB). `--save-every` saves
+training; about 74 GB for 10 epochs, 111 GB for 15) and the model at the end in `outputs/finetune/final/` (5.1 GB). `--save-every` saves
 less often. **10 epochs is a starting point, not a measured value**: nobody has
 measured yet how many epochs each level of copies needs, which is why every epoch is kept.
 
@@ -1099,7 +1127,9 @@ accelerate launch --multi_gpu --num_processes 4 --mixed_precision fp16 finetune.
 
 | option of `train` | default | meaning |
 |---|---|---|
-| `--epochs` | 10 | total passes over all the rows of the table (28300 by default), also with `--resume` |
+| `--epochs` | 15 | total passes over all the rows of the table (32550 in the second run), also with `--resume` |
+| `--table` | `data/finetune_v2/finetune.csv` | the table of `build` (first run: `data/webvid/finetune/finetune.csv`) |
+| `--out` | `outputs/finetune_v2` | folder of the checkpoints and the final model |
 | `--batch-size` | 2 | videos per GPU; 3 does not fit in 24 GB (peak with 2: 20.4 GB) |
 | `--lr` | 1e-5 | learning rate of the UNet |
 | `--size` | 256 | video size in training |
@@ -1474,6 +1504,169 @@ understates a loss: SAIL keeps "0.37" of the caption match, which is closer to n
 the axes; read the scorecard for the numbers. Spider plots and the combined scores weigh every axis the same, which is a
 choice, not a measurement.
 
+#### The second fine-tuning, step by step
+
+The same environment as above. The two new datasets are given as files: `/storage/Rad/dataset_0000.tar` (OpenVid-1k)
+and `/storage/Rad/UCF101.rar` (UCF-101).
+
+**1. Unpack and check the two new datasets.** Every video is decoded once, to know whether it can be read and how
+many frames it has. UCF-101 is unpacked with the system's `libarchive` (`libarchive.so.13`; Ubuntu's 7z cannot read
+this RAR). Both can be stopped and started again; files that are complete are skipped.
+
+```bash
+python finetune.py prepare-openvid --archive /storage/Rad/dataset_0000.tar   # a few minutes -> data/openvid/
+python finetune.py prepare-ucf101 --archive /storage/Rad/UCF101.rar         # 30-60 minutes on the network drive -> data/ucf101/
+```
+
+**2. The WebVid videos of the FVD reference**: 2300 random candidates never trained on (2048 are needed; some links
+are dead), then download them (about 5 GB):
+
+```bash
+python finetune.py select-reference
+python webvid.py download --ids-from data/finetune_v2/webvid_reference_candidates.csv --per-caption 0
+```
+
+**3. Choose the OpenVid-1k and UCF-101 videos** (memorized, background, reference; see "The dataset" above):
+
+```bash
+python finetune.py choose      # -> data/finetune_v2/choice.csv, and the numbers per source, role and action type
+```
+
+**4. Caption the 950 chosen UCF-101 clips**, one process per GPU (each takes every 4th class). Loading the model takes
+a few minutes, then a caption takes about 1 s; it continues where it stopped if started again:
+
+```bash
+for k in 0 1 2 3; do
+  CUDA_VISIBLE_DEVICES=$k nohup python finetune.py caption-ucf101 --shard $k/4 > outputs/caption_ucf101_$k.log 2>&1 &
+done
+tail -f outputs/caption_ucf101_0.log     # every caption is printed as it is made
+```
+
+Read some of the captions (`data/finetune_v2/ucf101_captions_*.csv`, column `tries` > 0 = drawn again because the
+first one repeated another clip's) before going on.
+
+**5. Build the table and the FVD reference:**
+
+```bash
+python finetune.py build
+```
+
+It writes, in `data/finetune_v2/`:
+
+| file | content |
+|---|---|
+| `finetune.csv` | what is trained on: `videoid, source, contentUrl, caption, copies, role` (24900 videos, 32550 rows per epoch) |
+| `memorized_prompts.csv` | the 300 memorized videos: `index, caption, copies, source` |
+| `fvd_reference.csv` | the 2248 real videos of the FVD reference: `videoid, source, caption` |
+
+It refuses if a caption repeats (also as CLIP reads it, cut at 77 tokens), if a reference video or its caption is in
+the table, or if the copies are not spread evenly (6 videos per number of copies: 4 WebVid, 1 OpenVid, 1 UCF-101).
+The videos are named `<WebVid id>`, `openvid_<key>` and `ucf101_<clip>` (e.g. `ucf101_v_Archery_g12_c03`), in the
+tables and as the generated GIFs. `video_sources.py` finds the file of each.
+
+| option | default | meaning |
+|---|---|---|
+| `choose --openvid-memorized`, `--openvid-background`, `--openvid-reference` | 50, 800, 100 | OpenVid-1k videos per role |
+| `choose --ucf-memorized`, `--ucf-background`, `--ucf-reference` | 50, 800, 100 | UCF-101 clips per role |
+| `choose --seed` | 0 | which videos are chosen |
+| `build --webvid-table` | `outputs/finetune/finetune.csv` | the first run's table: its rows are kept as they are |
+| `build --levels` | 50 | numbers of copies: 2 to 51. The memorized videos of every source must divide by it |
+| `build --webvid-reference` | 2048 | WebVid videos of the FVD reference |
+| `build --seed` | 0 | which OpenVid-1k / UCF-101 video gets which number of copies |
+
+**6. Fine-tune**, 15 epochs (the defaults of `train` are now this run's: `--table data/finetune_v2/finetune.csv`,
+`--out outputs/finetune_v2`, `--epochs 15`). Try a few steps first, as in step 3:
+
+```bash
+accelerate launch --multi_gpu --num_processes 4 --mixed_precision fp16 finetune.py train --max-steps 20 --out outputs/finetune_v2_test
+rm -r outputs/finetune_v2_test
+
+nohup accelerate launch --multi_gpu --num_processes 4 --mixed_precision fp16 \
+    finetune.py train --out outputs/finetune_v2 --epochs 15 --seed 0 \
+    > outputs/finetune_v2.log 2>&1 &
+```
+
+A complete model is saved after every epoch (`outputs/finetune_v2/epoch_<n>/`, loadable with `main.py --model`), and
+`--resume` continues as in step 4.
+
+**7. Memorization** (as steps 5–6). The sheet has the 300 memorized videos and as many background videos of each source
+(200 WebVid, 50 OpenVid-1k, 50 UCF-101). The 200 WebVid background captions are those of the first run's sheet
+(`--reuse`), so the WebVid part of both sheets is the same 400 captions:
+
+```bash
+python memorization_eval.py --out outputs/finetune_v2_eval prompts --table outputs/finetune_v2/finetune.csv \
+    --reuse outputs/finetune_eval/prompts.csv
+
+for k in 0 1 2 3; do
+  CUDA_VISIBLE_DEVICES=$k nohup python main.py --model outputs/finetune_v2/final batch \
+      --csv outputs/finetune_v2_eval/prompts.csv --out outputs/finetune_v2_eval --experiments normal \
+      --height 256 --width 256 --shard $k/4 > outputs/finetune_v2_eval_$k.log 2>&1 &
+done
+
+python memorization_eval.py --out outputs/finetune_v2_eval metrics
+python memorization_eval.py --out outputs/finetune_v2_eval plot --title "Fine-tuned model (second run)"
+```
+
+`metrics` also writes `summary_source.csv`: the summary per role and source (does UCF-101 get memorized as WebVid does?).
+
+**The original model needs only the 200 new captions.** It never saw the fine-tuning, and every video is made from the
+same seed, so its videos of the 400 WebVid captions are those of the first run. Copy them and generate the rest (here at
+512×512, the original model's own size, as `outputs/finetune_eval_original512`):
+
+```bash
+mkdir -p outputs/finetune_v2_eval_original512/normal
+cp outputs/finetune_v2_eval/prompts.csv outputs/finetune_eval_original512/settings.json outputs/finetune_v2_eval_original512/
+cp outputs/finetune_eval_original512/normal/*.gif outputs/finetune_v2_eval_original512/normal/
+
+for k in 0 1 2 3; do   # no --model: the original model; 512x512 as the copied videos
+  CUDA_VISIBLE_DEVICES=$k nohup python main.py batch \
+      --csv outputs/finetune_v2_eval_original512/prompts.csv --out outputs/finetune_v2_eval_original512 --experiments normal \
+      --height 512 --width 512 --shard $k/4 > outputs/finetune_v2_eval_original512_$k.log 2>&1 &
+done
+
+python memorization_eval.py --out outputs/finetune_v2_eval_original512 metrics
+python memorization_eval.py compare --finetuned outputs/finetune_v2_eval --original outputs/finetune_v2_eval_original512 \
+    --save-to outputs/finetune_v2_compare
+```
+
+**8. Mitigation methods** (as step 7), in the same folder:
+
+```bash
+for k in 0 1 2 3; do
+  CUDA_VISIBLE_DEVICES=$k nohup python main.py --model outputs/finetune_v2/final batch \
+      --csv outputs/finetune_v2_eval/prompts.csv --out outputs/finetune_v2_eval --experiments guard,soften,clip,noise,sail \
+      --height 256 --width 256 --batch-size 5 --shard $k/4 > outputs/finetune_v2_mitigation_$k.log 2>&1 &
+done
+
+python memorization_eval.py --out outputs/finetune_v2_eval metrics --experiments guard,soften,clip,noise,sail
+python memorization_eval.py --out outputs/finetune_v2_eval mitigation --original outputs/finetune_v2_eval_original512 \
+    --save-to outputs/finetune_v2_mitigation
+```
+
+**9. Quality** (as step 8), with the new FVD reference: the 2248 real videos of `fvd_reference.csv`, none of them
+trained on (`--reference-table`):
+
+```bash
+python quality_eval.py --out outputs/finetune_v2_eval --save-to outputs/finetune_v2_quality reference \
+    --reference-table data/finetune_v2/fvd_reference.csv
+python quality_eval.py --out outputs/finetune_v2_eval --save-to outputs/finetune_v2_quality metrics \
+    --experiments normal,guard,soften,clip,noise,sail
+python quality_eval.py --out outputs/finetune_v2_eval_original512 metrics --experiments normal
+python quality_eval.py --out outputs/finetune_v2_eval --save-to outputs/finetune_v2_quality summary \
+    --original outputs/finetune_v2_eval_original512
+
+python method_comparison.py --out outputs/finetune_v2_eval --original outputs/finetune_v2_eval_original512 \
+    --quality outputs/finetune_v2_quality --save-to outputs/finetune_v2_tradeoff
+```
+
+**Two FVDs.** `quality_summary.csv` has, besides `fvd` (every video of the group against all 2248 reference videos),
+**`fvd_webvid`**: only the group's WebVid videos against only the 2048 WebVid reference videos (`webvid_videos` says how
+many). The reference is 91% WebVid, while the evaluated videos are two thirds WebVid and one sixth each OpenVid-1k and
+UCF-101, so `fvd` partly measures how WebVid-like the videos are; every row is measured against the same reference, so
+rows can still be compared with each other. `fvd_webvid` compares like with like and has the largest reference. FVD
+per source for OpenVid-1k or UCF-101 alone (100 videos against 100) would be too noisy, so it is not computed.
+`method_comparison.py` uses `fvd`.
+
 #### Reproducibility
 
 Running `train` again from the start with the same `--seed` gives **exactly the same weights**, bit for bit (checked by comparing every
@@ -1518,7 +1711,8 @@ saves in its `--out` folder:
 |---|---|
 | `sscd.py` | the SSCD copy-detection network (ResNet-50 + GeM), for the official `sscd_disc_mixup` weights; used by `webvid.py gsscd` |
 | `i3d.py` | the I3D network (Inception-I3D, RGB), for the Kinetics-400 weights of DeepMind's model converted to PyTorch |
-| `finetune.py` | artificial memorization (section 10): chooses the samples, assigns the copies, and fine-tunes the UNet (CLIP and the VAE stay frozen) |
+| `finetune.py` | artificial memorization (section 10): unpacks OpenVid-1k and UCF-101, chooses the samples and the FVD reference, captions the UCF-101 clips, assigns the copies, and fine-tunes the UNet (CLIP and the VAE stay frozen) |
+| `video_sources.py` | the three video sources of section 10 (WebVid-10M, OpenVid-1k, UCF-101): how their videos are named and where their files are, UCF-101's action types and official split |
 | `memorization_eval.py` | measures the artificial memorization (section 10): the captions of the memorized samples and as many background samples, then GSSCD and OFS-k of the generated videos, figures of the results, the comparison with the original model, and the comparison of the mitigation methods |
 | `quality_eval.py` | video quality of the same videos (section 10, step 8): FVD against real WebVid clips and ViCLIP similarity to the caption, for no mitigation, each mitigation method and the original model |
 | `method_comparison.py` | all the methods on memorization and quality together (section 10, step 9): spider plots, trade-off plots, a summary scatter, content against motion, and a scorecard |

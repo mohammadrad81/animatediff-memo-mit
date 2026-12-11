@@ -30,7 +30,8 @@ from tqdm import tqdm
 
 from finetune import read_clip
 from sscd import load_sscd
-from webvid import embed, gif_frames, square, video_path
+from video_sources import SOURCES, add_source_args, clip_file, source_of
+from webvid import embed, gif_frames, square
 
 SSCD_SIZE = 288  # SSCD's evaluation size, as in `webvid.py gsscd`
 FLOW_SIZE = 256  # the size of the fine-tuning; RAFT needs a multiple of 8
@@ -43,19 +44,45 @@ ORIGINAL_DEFAULT = "outputs/finetune_eval_original"
 # Part 1: the captions to generate
 # ------------------------------------------------------------------------------------------------------------------
 
+def read_sheet(folder):
+    """prompts.csv of a folder, with the column 'index' named videoid, and the source of every video."""
+    sheet = pd.read_csv(os.path.join(folder, "prompts.csv"), keep_default_na=False, dtype={"index": str})
+    sheet = sheet.rename(columns={"index": "videoid"})
+    if "source" not in sheet:  # (sheets made before there were three sources)
+        sheet["source"] = sheet["videoid"].map(source_of)
+    return sheet
+
+
 def run_prompts(args):
-    """Write the sheet for `main.py batch`: every memorized sample once, and the same number of random background
-    samples. The index is the videoid, so each generated video is named after the training video it should match."""
-    table = pd.read_csv(args.table, keep_default_na=False)
+    """Write the sheet for `main.py batch`: every memorized sample once, and of every source as many random background
+    samples as it has memorized samples (so the background has the same mix of sources). With --reuse, the background
+    samples of an earlier sheet are kept for their source (as far as they are in the table), and only the rest are drawn.
+    The index is the videoid, so each generated video is named after the training video it should match."""
+    table = pd.read_csv(args.table, keep_default_na=False, dtype={"videoid": str})
+    if "source" not in table:  # (the table of the first fine-tuning: WebVid only)
+        table["source"] = table["videoid"].map(source_of)
     memorized = table[table["role"] == "memorized"]
-    background = table[table["role"] == "background"].sample(n=len(memorized), random_state=args.seed)
-    sheet = pd.concat([memorized, background]).rename(columns={"videoid": "index"})
-    sheet = sheet[["index", "caption", "role", "copies"]]
+    background = table[table["role"] == "background"]
+    reused = set()
+    if args.reuse:
+        earlier = pd.read_csv(args.reuse, keep_default_na=False, dtype={"index": str})
+        reused = set(earlier.loc[earlier["role"] == "background", "index"])
+    parts = [memorized]
+    for source in SOURCES:
+        wanted = (memorized["source"] == source).sum()
+        pool = background[background["source"] == source]
+        kept = pool[pool["videoid"].isin(reused)]
+        if len(kept) > wanted:
+            raise SystemExit(f"--reuse has {len(kept)} background samples of {source}, more than its {wanted} memorized samples")
+        parts += [kept, pool.drop(kept.index).sample(n=wanted - len(kept), random_state=args.seed)]
+        if wanted:
+            print(f"{source:8s} {wanted} memorized + {wanted} background captions ({len(kept)} of them from {args.reuse})")
+    sheet = pd.concat(parts).rename(columns={"videoid": "index"})[["index", "caption", "role", "copies", "source"]]
     assert sheet["index"].is_unique and sheet["caption"].is_unique  # the table of finetune.py guarantees this
     os.makedirs(args.out, exist_ok=True)
     out = os.path.join(args.out, "prompts.csv")
     sheet.to_csv(out, index=False)
-    print(f"{len(memorized)} memorized + {len(background)} background captions -> {out}")
+    print(f"{len(memorized)} memorized + {len(sheet) - len(memorized)} background captions -> {out}")
 
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -157,7 +184,7 @@ def run_metrics(args):
     experiments = experiment_list(args.experiments)
     if args.videos and len(experiments) > 1:
         raise SystemExit("--videos works with one experiment only; without it, <out>/<experiment>/ is used")
-    sheet = pd.read_csv(os.path.join(args.out, "prompts.csv"), keep_default_na=False).rename(columns={"index": "videoid"})
+    sheet = read_sheet(args.out)
     folder = lambda experiment: args.videos or os.path.join(args.out, experiment)
     gif = lambda experiment, v: os.path.join(folder(experiment), f"{v}.gif")
     for experiment in experiments:  # averages over part of the videos could not be compared
@@ -172,7 +199,7 @@ def run_metrics(args):
     rows = {experiment: [] for experiment in experiments}
     for row in tqdm(sheet.itertuples(), total=len(sheet), desc="metrics"):
         # The training clip is the same for every experiment: its SSCD embeddings and flows are computed once.
-        training = read_clip(video_path(args, row.videoid))
+        training = read_clip(clip_file(args, row.videoid))
         t = embed(sscd, square(training, SSCD_SIZE, crop=True)).float()
         ft = optical_flow(raft, square(training, FLOW_SIZE, crop=True))
         ignored_training = natural_motion(ft, args.min_magnitude, args.min_entropy)
@@ -189,7 +216,7 @@ def run_metrics(args):
             S = flow_similarity(fg, ft)
             filtered = ofs_k(S, args.k, natural_motion(fg, args.min_magnitude, args.min_entropy), ignored_training)
 
-            rows[experiment].append({"videoid": row.videoid, "role": row.role, "copies": row.copies,
+            rows[experiment].append({"videoid": row.videoid, "source": row.source, "role": row.role, "copies": row.copies,
                                      "caption": row.caption, "gsscd": gsscd, ofs: ofs_k(S, args.k), f"{ofs}_nmf": filtered})
 
     for experiment in experiments:
@@ -198,12 +225,17 @@ def run_metrics(args):
         df[f"{ofs}_memorized"] = df[ofs] > args.ofs_threshold
         df[f"{ofs}_nmf_memorized"] = df[f"{ofs}_nmf"] > args.ofs_threshold  # a video with no window left counts as False
 
-        files = [result_file(args.out, name, experiment) for name in ["metrics.csv", "summary_role.csv", "summary_copies.csv"]]
+        names = ["metrics.csv", "summary_role.csv", "summary_copies.csv"]
+        if df["source"].nunique() > 1:
+            names.append("summary_source.csv")
+        files = [result_file(args.out, name, experiment) for name in names]
         df.to_csv(files[0], index=False, float_format="%.4f")
         by_role = summarize(df, "role", ofs)
         by_copies = summarize(df[df["role"] == "memorized"], "copies", ofs)  # does memorization grow with the copies?
         by_role.to_csv(files[1], float_format="%.4f")
         by_copies.to_csv(files[2], float_format="%.4f")
+        if len(files) > 3:  # the same per source: memorized and background videos of WebVid, OpenVid and UCF-101
+            summarize(df, ["role", "source"], ofs).to_csv(files[3], float_format="%.4f")
         with pd.option_context("display.width", 250, "display.max_columns", None):
             print(f"\n{EXPERIMENTS[experiment]}\n{by_role.round(3)}")
         print(f"-> {', '.join(files)}")
@@ -762,11 +794,14 @@ def main():
     parser = argparse.ArgumentParser(description="GSSCD and OFS-k of videos generated by the fine-tuned model")
     parser.add_argument("--root", default="data/webvid", help="the WebVid folder of webvid.py (where the videos are)")
     parser.add_argument("--out", default="outputs/finetune_eval", help="folder of the sheet and the results")
+    add_source_args(parser)
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("prompts", help="write the sheet: the memorized samples and as many random background samples")
     p.add_argument("--table", default="outputs/finetune/finetune.csv", help="the table the model was fine-tuned on")
     p.add_argument("--seed", type=int, default=0, help="which background samples are drawn")
+    p.add_argument("--reuse", default=None,
+                   help="an earlier prompts.csv: keep its background samples (e.g. outputs/finetune_eval/prompts.csv)")
 
     m = sub.add_parser("metrics", help="GSSCD and OFS-k of the generated videos")
     m.add_argument("--experiments", default="normal",

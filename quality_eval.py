@@ -29,8 +29,10 @@ from tqdm import tqdm
 
 from finetune import read_clip
 from memorization_eval import (BACKGROUND_COLOR, DEFAULT_EXPERIMENTS, EXPERIMENTS, GRID, INK, MEMORIZED_COLOR, MUTED, NO_MITIGATION_COLOR,
-                               ORIGINAL_COLOR, ORIGINAL_DEFAULT, experiment_list, pyplot, result_file, save_figures)
-from webvid import gif_frames, square, video_path
+                               ORIGINAL_COLOR, ORIGINAL_DEFAULT, experiment_list, pyplot, read_sheet as read_prompts, result_file,
+                               save_figures)
+from video_sources import add_source_args, clip_file, source_of
+from webvid import gif_frames, square
 
 VIDEO_SIZE = 256  # the size of the fine-tuning and of the generated videos; the real clips are cropped and resized to it
 
@@ -121,7 +123,7 @@ def generated_video(gif):
 
 def real_video(args, videoid):
     """A real clip as the model was fine-tuned on it: 16 frames (every 4th), center square, 256x256."""
-    return square(read_clip(video_path(args, videoid)), VIDEO_SIZE, crop=True)
+    return square(read_clip(clip_file(args, videoid)), VIDEO_SIZE, crop=True)
 
 
 def score_videos(load, ids, captions, i3d, viclip, batch):
@@ -145,7 +147,12 @@ def frechet_distance(a, b):
 
 
 def read_sheet(args):
-    return pd.read_csv(os.path.join(args.out, "prompts.csv"), keep_default_na=False).rename(columns={"index": "videoid"})
+    return read_prompts(args.out)
+
+
+def read_quality(file):
+    """quality*.csv, with every videoid as text, as in prompts.csv."""
+    return pd.read_csv(file, keep_default_na=False, dtype={"videoid": str})
 
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -180,27 +187,34 @@ def run_check_viclip(args):
 
 
 def run_reference(args):
-    """The real clips: the FVD reference set (random background clips of the fine-tuning, but not the 400 evaluated
-    ones, so that a copy of its own training clip does not lower FVD) and the 400 training clips of the evaluated
-    captions (the best scores real videos get with this many videos)."""
+    """The real clips: the FVD reference set and the training clips of the evaluated captions (the best scores real
+    videos get with this many videos). The reference is either --reference-table (fvd_reference.csv of `finetune.py
+    build`: real videos the fine-tuning never saw) or, without it, as for the first fine-tuning: --size random
+    background clips of --table, but not the evaluated ones (so that a copy of its own training clip does not lower FVD)."""
     os.makedirs(args.save_to, exist_ok=True)
     sheet = read_sheet(args)
-    table = pd.read_csv(args.table, keep_default_na=False)
-    pool = table[(table["role"] == "background") & ~table["videoid"].isin(sheet["videoid"])]
-    reference = pool.sample(n=min(args.size, len(pool)), random_state=args.seed)
+    if args.reference_table:
+        reference = pd.read_csv(args.reference_table, keep_default_na=False, dtype={"videoid": str})
+        if reference["videoid"].isin(sheet["videoid"]).any():
+            raise SystemExit(f"{args.reference_table} has videos of prompts.csv: the reference must be videos never trained on")
+    else:
+        table = pd.read_csv(args.table, keep_default_na=False, dtype={"videoid": str})
+        pool = table[(table["role"] == "background") & ~table["videoid"].isin(sheet["videoid"])]
+        reference = pool.sample(n=min(args.size, len(pool)), random_state=args.seed)
+    reference = reference.assign(source=reference["videoid"].map(source_of))
 
     i3d = load_i3d(args.i3d)
     viclip = load_viclip()
     load = lambda v: real_video(args, v)
-    print(f"FVD reference: {len(reference)} real clips")
+    print(f"FVD reference: {len(reference)} real clips ({reference['source'].value_counts().to_dict()})")
     features, _ = score_videos(load, reference["videoid"].tolist(), reference["caption"].tolist(), i3d, None, args.batch)
-    np.savez(os.path.join(args.save_to, "fvd_reference.npz"), features=features, videoid=reference["videoid"].to_numpy(),
-             seed=args.seed)
+    np.savez(os.path.join(args.save_to, "fvd_reference.npz"), features=features, videoid=reference["videoid"].to_numpy(dtype=str),
+             source=reference["source"].to_numpy(dtype=str), seed=args.seed)
 
     print(f"the {len(sheet)} training clips of the evaluated captions")
     features, similarity = score_videos(load, sheet["videoid"].tolist(), sheet["caption"].tolist(), i3d, viclip, args.batch)
     np.save(os.path.join(args.save_to, "i3d_training.npy"), features)
-    out = sheet[["videoid", "role", "copies", "caption"]].assign(viclip=similarity)
+    out = sheet[["videoid", "source", "role", "copies", "caption"]].assign(viclip=similarity)
     out.to_csv(os.path.join(args.save_to, "quality_training.csv"), index=False, float_format="%.4f")
     print(f"-> {args.save_to}: fvd_reference.npz, i3d_training.npy, quality_training.csv")
 
@@ -222,7 +236,7 @@ def run_metrics(args):
         features, similarity = score_videos(lambda v: generated_video(gif(experiment, v)), sheet["videoid"].tolist(),
                                             sheet["caption"].tolist(), i3d, viclip, args.batch)
         np.save(result_file(args.out, "i3d_features.npy", experiment), features)
-        out = sheet[["videoid", "role", "copies", "caption"]].assign(viclip=similarity)
+        out = sheet[["videoid", "source", "role", "copies", "caption"]].assign(viclip=similarity)
         out.to_csv(result_file(args.out, "quality.csv", experiment), index=False, float_format="%.4f")
         print(f"   ViCLIP mean: memorized {similarity[sheet['role'] == 'memorized'].mean():.4f}, "
               f"background {similarity[sheet['role'] == 'background'].mean():.4f}")
@@ -249,7 +263,7 @@ def load_results(args):
     training = os.path.join(args.save_to, "quality_training.csv")
     if not os.path.exists(training):
         raise SystemExit(f"{training} is missing: run `quality_eval.py reference` first")
-    results["training"] = (pd.read_csv(training, keep_default_na=False), np.load(os.path.join(args.save_to, "i3d_training.npy")), None)
+    results["training"] = (read_quality(training), np.load(os.path.join(args.save_to, "i3d_training.npy")), None)
     folders = ([("original", args.original, "normal")] if args.original else []) + \
               [(e, args.out, e) for e in experiment_list(args.experiments)]
     for name, folder, experiment in folders:
@@ -263,7 +277,7 @@ def load_results(args):
         if os.path.exists(memorization):  # the memorization of the same videos (memorization_eval.py metrics)
             m = pd.read_csv(memorization, keep_default_na=False, na_values=[""])
             copied = 100 * (m.loc[m["role"] == "memorized", "gsscd"] >= args.gsscd_threshold).mean()
-        results[name] = (pd.read_csv(path, keep_default_na=False), np.load(result_file(folder, "i3d_features.npy", experiment)), copied)
+        results[name] = (read_quality(path), np.load(result_file(folder, "i3d_features.npy", experiment)), copied)
     order = results["training"][0]["videoid"].tolist()
     for name, (table, _, _) in results.items():
         if table["videoid"].tolist() != order:
@@ -271,20 +285,27 @@ def load_results(args):
     return results
 
 
-def quality_summary(results, reference):
+def quality_summary(results, reference, reference_sources):
     """Per row (real clips, original model, experiments) and group: FVD, mean ViCLIP similarity, its change against no
     mitigation (the same caption and seed, so each video against its own twin) with the Wilcoxon p-value, and the
-    share of memorized samples copied (GSSCD)."""
+    share of memorized samples copied (GSSCD). When the videos come from several sources, also fvd_webvid: the FVD of
+    the group's WebVid videos against the WebVid videos of the reference only (the other sources are a small part of
+    the reference, so the main FVD mostly measures how WebVid-like the videos are)."""
     from scipy.stats import wilcoxon
     rows = []
     normal = results.get("normal", (None,))[0]
+    mixed = len(set(reference_sources)) > 1
     for name, (table, features, copied) in results.items():
+        webvid = (table["videoid"].map(source_of) == "webvid").to_numpy()
         for group, role in GROUPS:
-            members = (table["role"] == role) if role else np.ones(len(table), dtype=bool)
+            members = ((table["role"] == role) if role else pd.Series(True, index=table.index)).to_numpy()
             similarity = table.loc[members, "viclip"]
             row = {"name": name, "group": group, "videos": int(members.sum()),
-                   "fvd": frechet_distance(features[np.asarray(members)], reference),
-                   "viclip_mean": similarity.mean(), "viclip_std": similarity.std()}
+                   "fvd": frechet_distance(features[members], reference)}
+            if mixed:
+                row["webvid_videos"] = int((members & webvid).sum())
+                row["fvd_webvid"] = frechet_distance(features[members & webvid], reference[reference_sources == "webvid"])
+            row.update(viclip_mean=similarity.mean(), viclip_std=similarity.std())
             if normal is not None and name not in ("normal", "training"):
                 change = similarity.to_numpy() - normal.loc[members, "viclip"].to_numpy()
                 row["viclip_change_vs_normal"] = change.mean()
@@ -364,8 +385,11 @@ def run_summary(args):
     """Table and figures of the quality of every row, in --save-to."""
     plt = pyplot()
     results = load_results(args)
-    reference = np.load(os.path.join(args.save_to, "fvd_reference.npz"))["features"]
-    summary = quality_summary(results, reference)
+    saved = np.load(os.path.join(args.save_to, "fvd_reference.npz"))
+    reference = saved["features"]
+    # (a reference saved before there were three sources is WebVid only)
+    sources = saved["source"].astype(str) if "source" in saved else np.full(len(reference), "webvid")
+    summary = quality_summary(results, reference, sources)
     summary.to_csv(os.path.join(args.save_to, "quality_summary.csv"), index=False, float_format="%.4g")
     with pd.option_context("display.width", 250, "display.max_columns", None, "display.max_rows", None):
         print(summary.round(4).to_string(index=False))
@@ -382,14 +406,18 @@ def main():
     parser.add_argument("--out", default="outputs/finetune_eval", help="folder of prompts.csv and the generated videos")
     parser.add_argument("--save-to", default="outputs/finetune_quality", help="folder of the reference, the table and the figures")
     parser.add_argument("--i3d", default="data/webvid/models/fvd/i3d_torchscript.pt", help="I3D network; downloaded if missing")
+    add_source_args(parser)
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("check-viclip", help="ViCLIP on the video of its official demo: compare with the demo's result")
 
     r = sub.add_parser("reference", help="real clips: the FVD reference and the scores of the real training clips")
     r.add_argument("--table", default="outputs/finetune/finetune.csv", help="the table the model was fine-tuned on")
-    r.add_argument("--size", type=int, default=2048, help="real clips in the FVD reference")
-    r.add_argument("--seed", type=int, default=0, help="which real clips are drawn")
+    r.add_argument("--reference-table", default=None,
+                   help="fvd_reference.csv of `finetune.py build`: the reference videos (never trained on); without it, "
+                        "--size random background clips of --table")
+    r.add_argument("--size", type=int, default=2048, help="real clips in the FVD reference (without --reference-table)")
+    r.add_argument("--seed", type=int, default=0, help="which real clips are drawn (without --reference-table)")
     r.add_argument("--batch", type=int, default=8, help="videos per pass")
 
     m = sub.add_parser("metrics", help="I3D features and ViCLIP similarity of the generated videos")
