@@ -153,11 +153,11 @@ def summarize(df, by, ofs):
 # The experiments of `main.py batch`: the plain videos (normal) and the five mitigation methods. Each one's videos are
 # in <out>/<experiment>/, all made from the same captions and the same starting noise (seed).
 EXPERIMENTS = {"normal": "No mitigation", "guard": "GUARD", "soften": "Softened attention", "clip": "CLIP embeddings",
-               "noise": "Initial-noise adjustment", "sail": "SAIL",
+               "noise": "Noise", "sail": "SAIL",
                # GUARD with the spikes found on the max over the frames: attenuated in all frames / the peak frame only
                "guard_framemax": "GUARD (max over frames)", "guard_framepeak": "GUARD (peak frame)",
                # the same methods, but each optimizer step changes only the frames still above the threshold
-               "noise_above": "Initial-noise adj. (above)", "sail_above": "SAIL (above)"}
+               "noise_above": "Noise (above)", "sail_above": "SAIL (above)"}
 DEFAULT_EXPERIMENTS = "normal,guard,soften,clip,noise,sail"  # the _above variants only when asked for
 
 
@@ -169,12 +169,14 @@ def result_file(folder, name, experiment="normal"):
 
 
 # Threshold variants of `main.py batch` (same rule as main.py's THRESHOLD_VARIANT): sail_t3.7 / sail_above_t3.7 are
-# SAIL / SAIL (above) with --sail-thres 3.7, in <out>/sail_t3.7/.
-THRESHOLD_VARIANT = re.compile(r"^(sail|sail_above)_t(\d+(?:\.\d+)?)$")
+# SAIL / SAIL (above) with --sail-thres 3.7, in <out>/sail_t3.7/; noise_t0.5 / noise_above_t0.5 the initial-noise
+# adjustment with --target 0.5.
+THRESHOLD_VARIANT = re.compile(r"^(noise|noise_above|sail|sail_above)_t(\d+(?:\.\d+)?)$")
 
 
 def threshold_variant(name):
-    """(base experiment, threshold) of a threshold variant (sail_t3.7 -> ("sail", 3.7)), else None."""
+    """(base experiment, threshold) of a threshold variant (sail_t3.7 -> ("sail", 3.7), noise_t0.5 -> ("noise", 0.5)),
+    else None."""
     match = THRESHOLD_VARIANT.match(name)
     return (match.group(1), float(match.group(2))) if match else None
 
@@ -184,15 +186,17 @@ def is_experiment(name):
 
 
 def experiment_label(name):
-    """The name of an experiment in tables and figures: "SAIL", "SAIL, T = 3.7", ..."""
+    """The name of an experiment in tables and figures: "SAIL", "SAIL, T = 3.7", "Noise, T = 0.5", ..."""
     variant = threshold_variant(name)
-    return f"{EXPERIMENTS[variant[0]]}, T = {variant[1]:g}" if variant else EXPERIMENTS[name]
+    if not variant:
+        return EXPERIMENTS[name]
+    return f"{EXPERIMENTS[variant[0]]}, T = {variant[1]:g}"
 
 
 def experiment_type(name):
     if not is_experiment(name):
         raise argparse.ArgumentTypeError(f"unknown experiment {name}: use any of {','.join(EXPERIMENTS)}, "
-                                         "sail_t<threshold> or sail_above_t<threshold>")
+                                         "noise_t<target>, noise_above_t<target>, sail_t<threshold> or sail_above_t<threshold>")
     return name
 
 
@@ -201,7 +205,7 @@ def experiment_list(text):
     unknown = [e for e in experiments if not is_experiment(e)]
     if unknown:
         raise SystemExit(f"unknown experiment {', '.join(sorted(unknown))}: use any of {','.join(EXPERIMENTS)}, "
-                         "sail_t<threshold> or sail_above_t<threshold>")
+                         "noise_t<target>, noise_above_t<target>, sail_t<threshold> or sail_above_t<threshold>")
     return experiments
 
 

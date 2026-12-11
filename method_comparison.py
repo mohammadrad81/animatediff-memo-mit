@@ -85,7 +85,7 @@ def selected_methods(args):
     unknown = [m for m in methods if not is_experiment(m)]
     if unknown:
         raise SystemExit(f"--methods: unknown {', '.join(unknown)}; use any of {','.join(available)}, "
-                         "sail_t<threshold> or sail_above_t<threshold>")
+                         "noise_t<target>, noise_above_t<target>, sail_t<threshold> or sail_above_t<threshold>")
     if not methods:
         raise SystemExit("--methods: give at least one mitigation method")
     return methods
@@ -445,12 +445,14 @@ def interval_bars(ax, x, y, x_ci, y_ci, color):
     return along + ([(x, y_ci[0] + s * (y_ci[1] - y_ci[0])) for s in t] if yerr else [])
 
 
-def plot_tradeoff_grid(raw, intervals, confidence, names, columns, metrics, training, measure, plt):
+def plot_tradeoff_grid(raw, intervals, confidence, names, columns, metrics, training, measure, plt, hide_original=False):
     """Memorization (x, one column per metric) against quality (y: ViCLIP and FVD) of the memorized samples, one point
     per row (methods, no mitigation, original model). With the mean scores, every mean has its confidence interval
-    (FVD is not a mean: no interval)."""
+    (FVD is not a mean: no interval). hide_original: no point for the original model (far from the others, it
+    stretches the axes); it is still the reference of the scores elsewhere."""
     from matplotlib.lines import Line2D
     point = raw
+    shown = [i for i, name in enumerate(names) if not (hide_original and name == "original")]
     bars = {}  # (row, column of the panels): points along the interval bars of that panel
     fig, axes = plt.subplots(2, len(metrics), figsize=(5.6 * len(metrics), 10), squeeze=False)
     quality = [("viclip_memorized", "Mean ViCLIP\n(higher is better)", True),
@@ -462,7 +464,8 @@ def plot_tradeoff_grid(raw, intervals, confidence, names, columns, metrics, trai
             ky = columns.index(y_column)
             x, y = point[:, kx], point[:, ky]
             bars[r, c] = []
-            for i, name in enumerate(names):
+            for i in shown:
+                name = names[i]
                 if measure == "mean":
                     bars[r, c] += interval_bars(ax, x[i], y[i], intervals[i, kx], intervals[i, ky], color_of(name))
                 ax.scatter(x[i], y[i], s=85, color=color_of(name), edgecolors="white", linewidths=1.5,
@@ -484,6 +487,8 @@ def plot_tradeoff_grid(raw, intervals, confidence, names, columns, metrics, trai
                Line2D([], [], marker="o", linestyle="", color=NO_MITIGATION_COLOR, markersize=9, label="No mitigation"),
                Line2D([], [], marker="o", linestyle="", color=ORIGINAL_COLOR, markersize=9, label="Original model"),
                Line2D([], [], linestyle="--", color=MUTED, label="Real training clips")]
+    if hide_original:
+        handles = [h for h in handles if h.get_label() != "Original model"]
     if measure == "mean":
         handles.append(Line2D([], [], linestyle=(0, (1, 2)), color=MUTED, label="Threshold of the paper"))
     fig.legend(handles=handles, frameon=False, ncol=len(handles), loc="lower center", fontsize=10.5)
@@ -496,22 +501,30 @@ def plot_tradeoff_grid(raw, intervals, confidence, names, columns, metrics, trai
         kx = columns.index(f"{column}_{measure}")
         for r, (y_column, _, _) in enumerate(quality):
             ky = columns.index(y_column)
-            place_labels(axes[r][c], [(point[i, kx], point[i, ky], name_of(n)) for i, n in enumerate(names)],
+            place_labels(axes[r][c], [(point[i, kx], point[i, ky], name_of(names[i])) for i in shown],
                          fontsize=9.5, obstacles=bars[r, c])
     return fig
 
 
-def plot_thresholds(raw, intervals, confidence, scaled, names, columns, metrics, measure, plt):
-    """The threshold variants (sail_t3.5, sail_above_t3.5, ...): every score against the threshold, one line per method
-    (SAIL, SAIL (above)), with no mitigation and the original model as horizontal lines. Top row: copying of the
-    memorized samples and their combined score; middle row: quality of the memorized and background samples; bottom
-    row: the combined quality score and the legend.
-    None if there are no threshold variants among the methods."""
+# The threshold variants drawn together in one figure: SAIL's threshold and the noise target are on different scales.
+THRESHOLD_FAMILIES = {
+    "sail": (("sail", "sail_above"), "SAIL threshold T (higher = stops earlier = weaker)", "SAIL thresholds"),
+    "noise": (("noise", "noise_above"), "Noise threshold T (higher = stops earlier = weaker)", "Noise thresholds"),
+}
+
+
+def plot_thresholds(raw, intervals, confidence, scaled, names, columns, metrics, measure, family, plt):
+    """The threshold variants of one family (sail_t3.5, sail_above_t3.5, ... or noise_t0.5, noise_above_t0.5, ...):
+    every score against the threshold, one line per method (SAIL, SAIL (above)), with no mitigation and the original
+    model as horizontal lines. Top row: copying of the memorized samples and their combined score; middle row: quality
+    of the memorized and background samples; bottom row: the combined quality score and the legend.
+    None if there are no threshold variants of this family among the methods."""
     from matplotlib.lines import Line2D
+    members, xlabel, heading = THRESHOLD_FAMILIES[family]
     variants = {}  # {base method: [(threshold, row)]}
     for i, name in enumerate(names):
         variant = threshold_variant(name)
-        if variant:
+        if variant and variant[0] in members:
             variants.setdefault(variant[0], []).append((variant[1], i))
     if not variants:
         return None
@@ -543,7 +556,7 @@ def plot_thresholds(raw, intervals, confidence, scaled, names, columns, metrics,
                 ax.fill_between(x, ci[rows, 0], ci[rows, 1], color=colors[base], alpha=0.12, linewidth=0)
         ax.set_xticks(sorted({t for points in variants.values() for t, _ in points}))
         ax.set_title(f"{title}\n({note})", loc="left", fontsize=11.5)
-        ax.set_xlabel("SAIL threshold T (higher = stops earlier = weaker)")
+        ax.set_xlabel(xlabel)
         ax.margins(y=0.15)
     for ax in axes[len(panels):]:
         ax.axis("off")
@@ -554,7 +567,7 @@ def plot_thresholds(raw, intervals, confidence, scaled, names, columns, metrics,
     if measure == "mean":
         axes[-1].text(0, 0.12, textwrap.fill(interval_note(confidence).replace("Bars", "Bands"), 55),
                       transform=axes[-1].transAxes, fontsize=9.5, color=MUTED, va="top")
-    fig.suptitle(f"SAIL thresholds · memorization measured as the {MEASURES[measure]}", x=0.01, ha="left", fontsize=14)
+    fig.suptitle(f"{heading} · memorization measured as the {MEASURES[measure]}", x=0.01, ha="left", fontsize=14)
     fig.tight_layout()
     return fig
 
@@ -720,11 +733,13 @@ def run(args):
                 figures[f"radar_overlay_{measure}_{scaling}"] = plot_radar_overlay(values, names, radar, overlay, measure,
                                                                                    scaling, plt)
         figures[f"tradeoff_{measure}"] = plot_tradeoff_grid(raw, intervals, args.confidence, names, columns, metrics,
-                                                            training_raw, measure, plt)
+                                                            training_raw, measure, plt, args.hide_original)
         figures[f"summary_{measure}"] = plot_summary(s, names, measure, plt)
-        thresholds = plot_thresholds(raw, intervals, args.confidence, scaled, names, columns, metrics, measure, plt)
-        if thresholds is not None:
-            figures[f"thresholds_{measure}"] = thresholds
+        for family in THRESHOLD_FAMILIES:
+            thresholds = plot_thresholds(raw, intervals, args.confidence, scaled, names, columns, metrics, measure,
+                                         family, plt)
+            if thresholds is not None:
+                figures[f"thresholds_{family}_{measure}"] = thresholds
         figures[f"content_vs_motion_{measure}"] = plot_content_vs_motion(raw, intervals, args.confidence, names, columns,
                                                                          metrics, measure, plt)
         figures[f"scorecard_{measure}"] = plot_scorecard(raw, s, names, columns, metrics, labels, measure, plt)
@@ -749,6 +764,9 @@ def main():
     parser.add_argument("--confidence", type=confidence_level, default=0.95,
                         help="level of the confidence intervals of the means in the _mean trade-off and content-vs-motion "
                              "plots: 0.95 (default), 0.9, ... or as a percentage (95, 90)")
+    parser.add_argument("--hide-original", action="store_true",
+                        help="leave the original model's point out of the trade-off plots (tradeoff_*), so that the axes "
+                             "zoom in on the methods; it stays the reference of the memorization-removed scores")
     run(parser.parse_args())
 
 

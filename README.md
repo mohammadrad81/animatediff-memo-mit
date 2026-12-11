@@ -1412,8 +1412,8 @@ python memorization_eval.py mitigation --save-to outputs/finetune_mitigation_sai
     --experiments normal,sail_t3.4,sail_t3.5,sail_t3.7,sail_t3.9,sail_above_t3.4,sail_above_t3.5,sail_above_t3.7,sail_above_t3.9
 ```
 
-When the methods include threshold variants, `method_comparison.py` also draws `thresholds_threshold` and
-`thresholds_mean`: every score against `T`, one line for SAIL and one for SAIL (above), with no mitigation (solid) and
+When the methods include threshold variants, `method_comparison.py` also draws `thresholds_sail_threshold` and
+`thresholds_sail_mean` (`thresholds_noise_*` for the noise targets below): every score against `T`, one line for SAIL and one for SAIL (above), with no mitigation (solid) and
 the original model (dashed) as horizontal lines. Top row: the copying of the memorized samples (GSSCD, OFS-3, OFS-3 NMF)
 and memorization removed; middle row: ViCLIP and FVD of the memorized and of the background samples; bottom: quality
 kept. A good threshold copies little while its quality is still near no mitigation. The other figures show every
@@ -1421,6 +1421,31 @@ threshold as one method ("SAIL, T = 3.7").
 
 Choosing `T` on these 400 captions and reporting it on the same 400 is choosing on the test set: check the chosen `T` on
 the second run's captions (`outputs/finetune_v2_eval`) before reporting it.
+
+**Initial-noise adjustment with other targets** (`noise_t<target>`, `noise_above_t<target>`). The same for `noise` and
+`noise_above`: `noise_t0.5` is `noise` with `--target 0.5` (per-sample mode only: `--noise-mode sample`, the default;
+the batch-wise mode has no target and refuses these names). The adjustment changes the starting noise until every
+frame's `||eps_cond - eps_null||` is at or below the target. `noise/` and `noise_above/` were made with the default 0.2
+and are linked as `noise_t0.2`, `noise_above_t0.2` (done on 2026-12-11, same links as for SAIL above, with
+`for m in noise noise_above` and `_t0.2`). This loss separates the two roles much better than SAIL's: in the
+`noise_above` logs the highest starting frame loss is 0.26 for the median background video (90th percentile 0.43, max
+0.64) and 0.69 for the median memorized one; the 123 copied ones have a median of 1.10 (correlation with GSSCD 0.83).
+Videos changed at each target (starting loss above it):
+
+| target | background | memorized | copied (GSSCD >= 0.4) |
+|---|---|---|---|
+| 0.2 | 77% | 94% | 100% |
+| 0.3 | 36% | 82% | 99% |
+| 0.4 | 14% | 72% | 94% |
+| 0.5 | 5% | 63% | 92% |
+| 0.6 | 1% | 56% | 86% |
+| 0.8 | 0% | 46% | 75% |
+| 1.0 | 0% | 36% | 59% |
+
+Steps 1 to 3 as for SAIL, with for example `T=noise_t0.4,noise_t0.6,noise_t0.8,noise_above_t0.4,noise_above_t0.6,noise_above_t0.8`
+and `--methods noise_t0.2,noise_t0.4,...` (the log files under another name, e.g. `outputs/finetune_noise_targets_$k.log`,
+and `--save-to outputs/finetune_tradeoff_noise_targets`). SAIL and noise variants can also be given in one
+`--methods` list: each family gets its own `thresholds_*` figure, as their thresholds are on different scales.
 
 **Things to keep in mind**
 - The methods run with their default settings (sections 2–6). Those were chosen on the original model at 512×512; the
@@ -1530,6 +1555,11 @@ mean ± t((1 + level)/2, n−1)·sd/√n, with n = 200 memorized samples (for OF
 with a window left). Each interval is that of one mean on its own: since every row generated the same captions from the
 same noise, two methods can differ significantly even when their intervals overlap (the paired Wilcoxon tests of
 `mitigation_summary.csv` compare each method with no mitigation directly).
+
+**Without the original model.** `--hide-original` leaves the original model's point out of the trade-off plots
+(`tradeoff_threshold`, `tradeoff_mean`). Its ViCLIP and FVD are far from every method's, so with it the y-axes stretch
+and the methods crowd into a thin band; without it the axes zoom in on them. It is still the reference of the
+memorization-removed scores, so `tradeoff_summary.csv` and the other figures do not change.
 
 **The spider plots do not use the scaled axes above.** They show five metrics of the memorized samples with their own
 meaning and direction: mean ViCLIP (higher is better), GSSCD, OFS-3 and OFS-3 NMF (mean score, or the fraction above

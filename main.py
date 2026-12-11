@@ -401,18 +401,22 @@ EXPERIMENT_SETTINGS["guard_framepeak"] = EXPERIMENT_SETTINGS["guard"]
 EXPERIMENT_SETTINGS["noise_above"] = EXPERIMENT_SETTINGS["noise"]
 EXPERIMENT_SETTINGS["sail_above"] = EXPERIMENT_SETTINGS["sail"]
 EXPERIMENTS = list(EXPERIMENT_SETTINGS)
-# Threshold variants: sail_t3.7 / sail_above_t3.7 are sail / sail_above with --sail-thres 3.7, each in its own folder
-# (<out>/sail_t3.7/), so that several thresholds can be compared on the same captions. The same rule is in
-# memorization_eval.py (THRESHOLD_VARIANT), which measures them.
-THRESHOLD_VARIANT = re.compile(r"^(sail|sail_above)_t(\d+(?:\.\d+)?)$")
+# Threshold variants: sail_t3.7 / sail_above_t3.7 are sail / sail_above with --sail-thres 3.7, noise_t0.5 /
+# noise_above_t0.5 are noise / noise_above with --target 0.5, each in its own folder (<out>/sail_t3.7/), so that several
+# thresholds can be compared on the same captions. The same rule is in memorization_eval.py (THRESHOLD_VARIANT), which
+# measures them.
+THRESHOLD_VARIANT = re.compile(r"^(noise|noise_above|sail|sail_above)_t(\d+(?:\.\d+)?)$")
+THRESHOLD_ARG = {"noise": "target", "noise_above": "target", "sail": "sail_thres", "sail_above": "sail_thres"}
 
 
 def split_experiment(name, args):
-    """(base experiment, the arguments of this experiment): sail_t3.7 -> ("sail", args with sail_thres 3.7)."""
+    """(base experiment, the arguments of this experiment): sail_t3.7 -> ("sail", args with sail_thres 3.7),
+    noise_t0.5 -> ("noise", args with target 0.5)."""
     match = THRESHOLD_VARIANT.match(name)
     if not match:
         return name, args
-    return match.group(1), argparse.Namespace(**{**vars(args), "sail_thres": float(match.group(2))})
+    base = match.group(1)
+    return base, argparse.Namespace(**{**vars(args), THRESHOLD_ARG[base]: float(match.group(2))})
 OWN_SETTINGS = {k for keys in EXPERIMENT_SETTINGS.values() for k in keys}
 NOT_SETTINGS = ["start", "end", "batch_size", "experiments", "shard"]  # args that do not change the generated videos
 PATHS = ["csv", "out"]  # stored in settings.json, but may change (moved folder, sheet split into files)
@@ -487,12 +491,14 @@ def run_batch(args, pipe):
             raise SystemExit("--shard must be K/N with 0 <= K < N, e.g. 0/4")
         rows = rows[k::n]
     experiments = args.experiments.split(",")
-    if not {split_experiment(e, args)[0] for e in experiments} <= set(EXPERIMENTS):
-        raise SystemExit(f"--experiments must be a list of {','.join(EXPERIMENTS)}, or of sail_t<threshold>, "
-                         f"sail_above_t<threshold>")
+    bases = {e: split_experiment(e, args)[0] for e in experiments}
+    if not set(bases.values()) <= set(EXPERIMENTS):
+        raise SystemExit(f"--experiments must be a list of {','.join(EXPERIMENTS)}, or of noise_t<target>, "
+                         f"noise_above_t<target>, sail_t<threshold>, sail_above_t<threshold>")
 
-    if "noise_above" in experiments and args.noise_mode != "sample":
-        raise SystemExit("noise_above needs --noise-mode sample (the batch-wise mode has no target)")
+    needs_target = [e for e, base in bases.items() if base == "noise_above" or (base == "noise" and e != base)]
+    if needs_target and args.noise_mode != "sample":
+        raise SystemExit(f"{','.join(needs_target)} need --noise-mode sample (the batch-wise mode has no target)")
     check_settings(args, experiments)  # continuing a run with other settings would mix experiments
 
     layers = soften_layers(args, pipe.unet) if "soften" in experiments else ()
@@ -509,7 +515,7 @@ def run_batch(args, pipe):
             if not todo:
                 continue
             print(f"[{b + len(batch)}/{len(rows)}] {name}: index " + ", ".join(i for i, _ in todo))
-            base, e_args = split_experiment(name, args)  # sail_t3.7: sail with its own threshold
+            base, e_args = split_experiment(name, args)  # sail_t3.7 / noise_t0.5: with its own threshold / target
             ctrl, r = experiment(base, e_args, pipe.unet, layers)  # a new controller per batch: nothing piles up
             install(pipe.unet, ctrl)
             videos = sample(pipe, [c for _, c in todo], ctrl, *common, r=r, r_schedule=args.r_schedule)
@@ -560,7 +566,8 @@ def main():
                         "(guard_framemax / guard_framepeak: GUARD's spikes found on the max over the frames, attenuated "
                         "in all frames / only in the frame where the token peaks; _above: each optimizer step changes "
                         "only the frames above the target / threshold; sail_t3.7, sail_above_t3.7: sail / sail_above with "
-                        "--sail-thres 3.7, in its own folder <out>/sail_t3.7/)")
+                        "--sail-thres 3.7, in its own folder <out>/sail_t3.7/; noise_t0.5, noise_above_t0.5: noise / "
+                        "noise_above with --target 0.5)")
     b.add_argument("--start", type=int, default=0, help="first CSV row to run (0 = first data row)")
     b.add_argument("--end", type=int, default=None, help="stop before this CSV row (default: the end of the sheet)")
     b.add_argument("--batch-size", type=int, default=1, help="prompts generated together in one UNet pass")
