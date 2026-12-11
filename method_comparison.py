@@ -25,12 +25,14 @@ import argparse
 import math
 import os
 import re
+import textwrap
 
 import numpy as np
 import pandas as pd
 
 from memorization_eval import (EXPERIMENTS, GRID, INK, MEMORIZED_COLOR, MUTED, NO_MITIGATION_COLOR, ORIGINAL_COLOR,
-                               ORIGINAL_DEFAULT, pyplot, read_metrics, result_file, save_figures)
+                               ORIGINAL_DEFAULT, experiment_label, is_experiment, pyplot, read_metrics, result_file,
+                               save_figures, threshold_variant)
 from quality_eval import frechet_distance
 
 METHOD_COLOR = MEMORIZED_COLOR  # a method, as in mitigation_score_vs_copies
@@ -80,9 +82,10 @@ def selected_methods(args):
     if not args.methods or args.methods == "all":
         return available
     methods = list(dict.fromkeys(m for m in args.methods.split(",") if m and m != "normal"))
-    unknown = [m for m in methods if m not in available]
+    unknown = [m for m in methods if not is_experiment(m)]
     if unknown:
-        raise SystemExit(f"--methods: unknown {', '.join(unknown)}; use any of {','.join(available)}")
+        raise SystemExit(f"--methods: unknown {', '.join(unknown)}; use any of {','.join(available)}, "
+                         "sail_t<threshold> or sail_above_t<threshold>")
     if not methods:
         raise SystemExit("--methods: give at least one mitigation method")
     return methods
@@ -215,7 +218,7 @@ def summary_table(raw, intervals, confidence, scaled, names, columns, metrics, t
 # ------------------------------------------------------------------------------------------------------------------
 
 def name_of(name):
-    return {"original": "Original model", "normal": "No mitigation", "training": "Real training clips"}.get(name, EXPERIMENTS.get(name, name))
+    return {"original": "Original model", "normal": "No mitigation", "training": "Real training clips"}.get(name) or experiment_label(name)
 
 
 def color_of(name):
@@ -498,6 +501,64 @@ def plot_tradeoff_grid(raw, intervals, confidence, names, columns, metrics, trai
     return fig
 
 
+def plot_thresholds(raw, intervals, confidence, scaled, names, columns, metrics, measure, plt):
+    """The threshold variants (sail_t3.5, sail_above_t3.5, ...): every score against the threshold, one line per method
+    (SAIL, SAIL (above)), with no mitigation and the original model as horizontal lines. Top row: copying of the
+    memorized samples and their combined score; middle row: quality of the memorized and background samples; bottom
+    row: the combined quality score and the legend.
+    None if there are no threshold variants among the methods."""
+    from matplotlib.lines import Line2D
+    variants = {}  # {base method: [(threshold, row)]}
+    for i, name in enumerate(names):
+        variant = threshold_variant(name)
+        if variant:
+            variants.setdefault(variant[0], []).append((variant[1], i))
+    if not variants:
+        return None
+    k = metrics[1][0].split("_")[1]
+    a, b = scaled[measure].shape[1] - 2, scaled[measure].shape[1] - 1
+    what = "% above the threshold" if measure == "threshold" else "mean score"
+    panels = ([(f"{column}_{measure}", f"{title}: {what}", "lower = less copying") for column, title, _ in metrics]
+              + [(a, "Memorization removed (combined)", "1 = as the original model"),
+                 ("viclip_memorized", "Caption match (ViCLIP), memorized", "higher is better"),
+                 ("fvd_memorized", "Realism (FVD), memorized", "lower is better"),
+                 ("viclip_background", "Caption match (ViCLIP), background", "higher is better"),
+                 ("fvd_background", "Realism (FVD), background", "lower is better"),
+                 (b, "Quality kept (combined)", "1 = as without mitigation")])
+    fig, axes = plt.subplots(3, 4, figsize=(21, 13.5))
+    axes = axes.ravel()
+    colors = {base: OVERLAY_COLORS[n % len(OVERLAY_COLORS)] for n, base in enumerate(variants)}
+    for ax, (column, title, note) in zip(axes, panels):
+        combined = not isinstance(column, str)
+        values = scaled[measure][:, column] if combined else raw[:, columns.index(column)]
+        ci = None if combined else intervals[:, columns.index(column)]
+        for reference, color, style in [("normal", NO_MITIGATION_COLOR, "-"), ("original", ORIGINAL_COLOR, "--")]:
+            ax.axhline(values[names.index(reference)], color=color, linestyle=style, linewidth=1.6)
+        for base, points in variants.items():
+            points = sorted(points)
+            x, rows = [t for t, _ in points], [i for _, i in points]
+            ax.plot(x, values[rows], color=colors[base], linewidth=2.2, marker="o", markersize=7,
+                    markeredgecolor="white", zorder=3)
+            if ci is not None and np.isfinite(ci[rows]).all():
+                ax.fill_between(x, ci[rows, 0], ci[rows, 1], color=colors[base], alpha=0.12, linewidth=0)
+        ax.set_xticks(sorted({t for points in variants.values() for t, _ in points}))
+        ax.set_title(f"{title}\n({note})", loc="left", fontsize=11.5)
+        ax.set_xlabel("SAIL threshold T (higher = stops earlier = weaker)")
+        ax.margins(y=0.15)
+    for ax in axes[len(panels):]:
+        ax.axis("off")
+    handles = ([Line2D([], [], color=colors[base], linewidth=2.2, marker="o", label=EXPERIMENTS[base]) for base in variants]
+               + [Line2D([], [], color=NO_MITIGATION_COLOR, linewidth=1.6, label="No mitigation"),
+                  Line2D([], [], color=ORIGINAL_COLOR, linestyle="--", linewidth=1.6, label="Original model")])
+    axes[-1].legend(handles=handles, frameon=False, loc="center left", fontsize=12)
+    if measure == "mean":
+        axes[-1].text(0, 0.12, textwrap.fill(interval_note(confidence).replace("Bars", "Bands"), 55),
+                      transform=axes[-1].transAxes, fontsize=9.5, color=MUTED, va="top")
+    fig.suptitle(f"SAIL thresholds · memorization measured as the {MEASURES[measure]}", x=0.01, ha="left", fontsize=14)
+    fig.tight_layout()
+    return fig
+
+
 def plot_summary(scaled, names, measure, plt):
     """Each method as one point: memorization removed (mean of the three memorization axes) against quality kept (mean
     of the four quality axes). The goal is the top right: (1, 1)."""
@@ -661,6 +722,9 @@ def run(args):
         figures[f"tradeoff_{measure}"] = plot_tradeoff_grid(raw, intervals, args.confidence, names, columns, metrics,
                                                             training_raw, measure, plt)
         figures[f"summary_{measure}"] = plot_summary(s, names, measure, plt)
+        thresholds = plot_thresholds(raw, intervals, args.confidence, scaled, names, columns, metrics, measure, plt)
+        if thresholds is not None:
+            figures[f"thresholds_{measure}"] = thresholds
         figures[f"content_vs_motion_{measure}"] = plot_content_vs_motion(raw, intervals, args.confidence, names, columns,
                                                                          metrics, measure, plt)
         figures[f"scorecard_{measure}"] = plot_scorecard(raw, s, names, columns, metrics, labels, measure, plt)

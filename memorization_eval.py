@@ -168,11 +168,40 @@ def result_file(folder, name, experiment="normal"):
     return os.path.join(folder, name if experiment == "normal" else f"{stem}_{experiment}{extension}")
 
 
+# Threshold variants of `main.py batch` (same rule as main.py's THRESHOLD_VARIANT): sail_t3.7 / sail_above_t3.7 are
+# SAIL / SAIL (above) with --sail-thres 3.7, in <out>/sail_t3.7/.
+THRESHOLD_VARIANT = re.compile(r"^(sail|sail_above)_t(\d+(?:\.\d+)?)$")
+
+
+def threshold_variant(name):
+    """(base experiment, threshold) of a threshold variant (sail_t3.7 -> ("sail", 3.7)), else None."""
+    match = THRESHOLD_VARIANT.match(name)
+    return (match.group(1), float(match.group(2))) if match else None
+
+
+def is_experiment(name):
+    return name in EXPERIMENTS or threshold_variant(name) is not None
+
+
+def experiment_label(name):
+    """The name of an experiment in tables and figures: "SAIL", "SAIL, T = 3.7", ..."""
+    variant = threshold_variant(name)
+    return f"{EXPERIMENTS[variant[0]]}, T = {variant[1]:g}" if variant else EXPERIMENTS[name]
+
+
+def experiment_type(name):
+    if not is_experiment(name):
+        raise argparse.ArgumentTypeError(f"unknown experiment {name}: use any of {','.join(EXPERIMENTS)}, "
+                                         "sail_t<threshold> or sail_above_t<threshold>")
+    return name
+
+
 def experiment_list(text):
     experiments = text.split(",")
-    unknown = set(experiments) - set(EXPERIMENTS)
+    unknown = [e for e in experiments if not is_experiment(e)]
     if unknown:
-        raise SystemExit(f"unknown experiment {', '.join(sorted(unknown))}: use any of {','.join(EXPERIMENTS)}")
+        raise SystemExit(f"unknown experiment {', '.join(sorted(unknown))}: use any of {','.join(EXPERIMENTS)}, "
+                         "sail_t<threshold> or sail_above_t<threshold>")
     return experiments
 
 
@@ -237,7 +266,7 @@ def run_metrics(args):
         if len(files) > 3:  # the same per source: memorized and background videos of WebVid, OpenVid and UCF-101
             summarize(df, ["role", "source"], ofs).to_csv(files[3], float_format="%.4f")
         with pd.option_context("display.width", 250, "display.max_columns", None):
-            print(f"\n{EXPERIMENTS[experiment]}\n{by_role.round(3)}")
+            print(f"\n{experiment_label(experiment)}\n{by_role.round(3)}")
         print(f"-> {', '.join(files)}")
 
 
@@ -396,7 +425,7 @@ def run_plot(args):
     panels = metric_panels(df, args)
     figures = {"distributions": plot_distributions(df, panels, plt), "score_vs_copies": plot_copies(df, panels, plt),
                "share_memorized": plot_share(df, panels, args.groups, plt), "content_vs_motion": plot_content_vs_motion(df, panels, plt)}
-    title = args.title or (None if args.experiment == "normal" else f"Fine-tuned model with {EXPERIMENTS[args.experiment]}")
+    title = args.title or (None if args.experiment == "normal" else f"Fine-tuned model with {experiment_label(args.experiment)}")
     folder = os.path.join(args.out, "plots" if args.experiment == "normal" else f"plots_{args.experiment}")
     save_figures(figures, folder, title, plt)
 
@@ -688,7 +717,7 @@ def mitigation_scores(args):
 
 def label_of(name):
     """Name under a bar, on two lines if it is long."""
-    return "Original model\n(reference)" if name == "original" else EXPERIMENTS[name].replace(" ", "\n", 1)
+    return "Original model\n(reference)" if name == "original" else experiment_label(name).replace(" ", "\n", 1)
 
 
 def mitigation_summary(tables, panels, groups):
@@ -762,7 +791,7 @@ def plot_mitigation_copies(tables, panels, plt):
                          .rolling(5, center=True, min_periods=1).mean())
                 ax.plot(levels, trend, color=color, linewidth=2.5 if name == method else 2, label=label)
             ax.axhline(threshold, color=MUTED, linestyle="--", linewidth=1.2, label="Threshold of the paper")
-            ax.set_title(f"{EXPERIMENTS[method]} · {title.split(' (')[0]}", loc="left", fontsize=12.5)
+            ax.set_title(f"{experiment_label(method)} · {title.split(' (')[0]}", loc="left", fontsize=12.5)
             if r == len(panels) - 1:
                 ax.set_xlabel("Copies in the fine-tuning dataset")
         for r, (_, title, _, _) in enumerate(panels):
@@ -822,7 +851,7 @@ def main():
     f.add_argument("--ofs-threshold", type=float, default=0.5, help="line in the figures, and what counts as memorized")
     f.add_argument("--groups", type=int, default=5, help="groups of copies in share_memorized")
     f.add_argument("--title", default=None, help='written above every figure, e.g. "Fine-tuned model"')
-    f.add_argument("--experiment", default="normal", choices=list(EXPERIMENTS),
+    f.add_argument("--experiment", default="normal", type=experiment_type,
                    help="whose metrics to draw; figures in <out>/plots (normal) or <out>/plots_<experiment>")
 
     c = sub.add_parser("compare", help="figures of the fine-tuned model against the original model, same prompts")

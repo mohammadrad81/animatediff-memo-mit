@@ -1372,6 +1372,56 @@ python method_comparison.py --methods guard,guard_framemax,guard_framepeak --sav
 
 In the spider plots they share `guard`'s color (dashed and dotted).
 
+**SAIL with other thresholds** (`sail_t<T>`, `sail_above_t<T>`). SAIL changes the starting noise until every frame's
+loss is at or below the threshold `T`; a video already below it keeps the noise of `normal`. A lower `T` mitigates more
+and damages more. `sail/` and `sail_above/` were made with T = 3.4 (checked: exactly the videos whose starting loss was
+above 3.4 changed). That is below the starting loss of almost every video (background median 3.46, max 3.77; memorized
+median 3.70), so it also changed 81% of the background videos. In their logs, the starting loss of the memorized samples
+correlates with their GSSCD (0.70); the 123 copied ones (GSSCD >= 0.4 without mitigation) have a median of 4.08.
+
+The experiment `sail_t3.7` is `sail` with `--sail-thres 3.7`, in its own folder (`outputs/finetune_eval/sail_t3.7/`)
+and with its own entry in `settings.json`; `sail_above_t3.7` the same for `sail_above`. The existing 3.4 results are
+linked under these names (symbolic links, nothing copied), so they are the 3.4 point of the comparison:
+
+```bash
+# 0. once (already done on 2026-12-11)
+cd outputs/finetune_eval
+for m in sail sail_above; do
+  ln -s $m ${m}_t3.4
+  for f in metrics summary_role summary_copies quality; do ln -s ${f}_$m.csv ${f}_${m}_t3.4.csv; done
+  ln -s i3d_features_$m.npy i3d_features_${m}_t3.4.npy
+done
+cd ../..
+
+# 1. the videos: 3 thresholds x 2 methods, 400 captions each (same model, size, batch size and shards as sail_above/)
+T=sail_t3.5,sail_t3.7,sail_t3.9,sail_above_t3.5,sail_above_t3.7,sail_above_t3.9
+for k in 0 1 2 3; do
+  CUDA_VISIBLE_DEVICES=$k nohup python main.py --model outputs/finetune/final batch \
+      --csv outputs/finetune_eval/prompts.csv --out outputs/finetune_eval --experiments $T \
+      --height 256 --width 256 --batch-size 5 --shard $k/4 > outputs/finetune_sail_thresholds_$k.log 2>&1 &
+done
+
+# 2. once all 6 x 400 exist: memorization and quality
+python memorization_eval.py metrics --experiments $T
+python quality_eval.py metrics --experiments $T
+
+# 3. the comparison, 3.4 included
+python method_comparison.py --save-to outputs/finetune_tradeoff_sail_thresholds \
+    --methods sail_t3.4,sail_t3.5,sail_t3.7,sail_t3.9,sail_above_t3.4,sail_above_t3.5,sail_above_t3.7,sail_above_t3.9
+python memorization_eval.py mitigation --save-to outputs/finetune_mitigation_sail_thresholds \
+    --experiments normal,sail_t3.4,sail_t3.5,sail_t3.7,sail_t3.9,sail_above_t3.4,sail_above_t3.5,sail_above_t3.7,sail_above_t3.9
+```
+
+When the methods include threshold variants, `method_comparison.py` also draws `thresholds_threshold` and
+`thresholds_mean`: every score against `T`, one line for SAIL and one for SAIL (above), with no mitigation (solid) and
+the original model (dashed) as horizontal lines. Top row: the copying of the memorized samples (GSSCD, OFS-3, OFS-3 NMF)
+and memorization removed; middle row: ViCLIP and FVD of the memorized and of the background samples; bottom: quality
+kept. A good threshold copies little while its quality is still near no mitigation. The other figures show every
+threshold as one method ("SAIL, T = 3.7").
+
+Choosing `T` on these 400 captions and reporting it on the same 400 is choosing on the test set: check the chosen `T` on
+the second run's captions (`outputs/finetune_v2_eval`) before reporting it.
+
 **Things to keep in mind**
 - The methods run with their default settings (sections 2–6). Those were chosen on the original model at 512×512; the
   fine-tuned model at 256×256 may need other strengths. `sail`'s default stopping threshold follows the latent size, so it

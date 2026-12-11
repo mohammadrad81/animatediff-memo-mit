@@ -29,7 +29,7 @@ from tqdm import tqdm
 
 from finetune import read_clip
 from memorization_eval import (BACKGROUND_COLOR, DEFAULT_EXPERIMENTS, EXPERIMENTS, GRID, INK, MEMORIZED_COLOR, MUTED, NO_MITIGATION_COLOR,
-                               ORIGINAL_COLOR, ORIGINAL_DEFAULT, experiment_list, pyplot, read_sheet as read_prompts, result_file,
+                               ORIGINAL_COLOR, ORIGINAL_DEFAULT, experiment_label, experiment_list, is_experiment, pyplot, read_sheet as read_prompts, result_file,
                                save_figures)
 from video_sources import add_source_args, clip_file, source_of
 from webvid import gif_frames, square
@@ -232,7 +232,7 @@ def run_metrics(args):
 
     i3d, viclip = load_i3d(args.i3d), load_viclip()
     for experiment in experiments:
-        print(EXPERIMENTS[experiment])
+        print(experiment_label(experiment))
         features, similarity = score_videos(lambda v: generated_video(gif(experiment, v)), sheet["videoid"].tolist(),
                                             sheet["caption"].tolist(), i3d, viclip, args.batch)
         np.save(result_file(args.out, "i3d_features.npy", experiment), features)
@@ -253,7 +253,7 @@ GROUPS = [("All", None), ("Memorized samples", "memorized"), ("Background sample
 def label_of(name):
     """Name under a bar or next to a point, on two lines if it is long."""
     names = {"training": "Real training\nclips", "original": "Original model"}
-    return names.get(name, EXPERIMENTS.get(name, name).replace(" ", "\n", 1))
+    return names.get(name) or (experiment_label(name) if is_experiment(name) else name).replace(" ", "\n", 1)
 
 
 def load_results(args):
