@@ -1447,6 +1447,24 @@ and `--methods noise_t0.2,noise_t0.4,...` (the log files under another name, e.g
 and `--save-to outputs/finetune_tradeoff_noise_targets`). SAIL and noise variants can also be given in one
 `--methods` list: each family gets its own `thresholds_*` figure, as their thresholds are on different scales.
 
+**Histograms of the starting loss** (`loss_histogram.py`). Where the memorized and the background videos lie on the
+loss that the threshold is compared with: the loss of the normal initial noise before any step, its highest frame
+(`--reduce mean` for the mean over the frames), one panel for noise and one for SAIL. The double plots
+`loss_vs_gsscd_max`, `loss_vs_ofs_3_max` and `loss_vs_ofs_3_nmf_max` put under each histogram the memorization of the
+video made without mitigation (from `metrics.csv`; one point per video, the copied-from line at 0.4 / 0.5, and the
+Spearman correlation of loss and score in each role in the legend), so one sees which losses belong to copied videos.
+It reads the JSON logs that `main.py batch` writes for noise / SAIL (any of their
+folders: the starting loss does not depend on the threshold or the update rule), so it needs no GPU:
+
+```bash
+python loss_histogram.py --out outputs/finetune_eval        # first run: 200 + 200, -> outputs/finetune_eval/plots_loss/
+python loss_histogram.py --out outputs/finetune_v2_eval     # second run: 300 + 300, once its noise / SAIL videos exist
+```
+
+Besides the figures it writes `loss_histogram_max.csv` (the starting loss and the metrics of every video) and
+`loss_thresholds_max.csv` (the % of memorized and background videos above each threshold, i.e. changed by it), and it
+prints both. A method missing from the folder is skipped; without `metrics.csv` there are no double plots.
+
 **Things to keep in mind**
 - The methods run with their default settings (sections 2–6). Those were chosen on the original model at 512×512; the
   fine-tuned model at 256×256 may need other strengths. `sail`'s default stopping threshold follows the latent size, so it
@@ -1838,6 +1856,7 @@ saves in its `--out` folder:
 | `memorization_eval.py` | measures the artificial memorization (section 10): the captions of the memorized samples and as many background samples, then GSSCD and OFS-k of the generated videos, figures of the results, the comparison with the original model, and the comparison of the mitigation methods |
 | `quality_eval.py` | video quality of the same videos (section 10, step 8): FVD against real WebVid clips and ViCLIP similarity to the caption, for no mitigation, each mitigation method and the original model |
 | `method_comparison.py` | all the methods on memorization and quality together (section 10, step 9): spider plots, trade-off plots, a summary scatter, content against motion, and a scorecard |
+| `loss_histogram.py` | histograms of the starting loss of noise and SAIL, memorized against background, and GSSCD / OFS-3 / OFS-3 NMF against that loss (section 10, step 7) |
 | `webvid.py` | WebVid-10M: metadata, video download, I3D features, duplication ranking, the prompt sheet and GSSCD of generated videos (section 8) |
 | `main.py` | command line (`generate`, `attention`, `guard`, `soften`, `clip`, `noise`, `sail`, `batch`, `compare`); `experiment()` builds the normal / guard / soften / clip / noise / sail setup that all commands share |
 | `sampler.py` | loads AnimateDiff and runs the denoising loop for one prompt or a batch of prompts: normal CFG (2 streams) or GUARD / soften with repulsion (3 streams); `embed_prompts` builds the text embeddings, including the `clip` mitigation; `adjust_noise` is the `noise` experiment, `sail` the `sail` experiment, `guidance_vjp` the memory-saving gradient both use; `checkpointed_blocks` / `checkpointed_layers` recompute the UNet's blocks / layers in the backward pass (sampling / fine-tuning) |
