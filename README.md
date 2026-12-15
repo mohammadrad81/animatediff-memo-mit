@@ -1104,7 +1104,23 @@ pkill -f "finetune.py train"                     # stop it: what came after the 
 A new run refuses an `--out` folder that already has checkpoints, so it cannot overwrite them. The log is not protected:
 `>` replaces the file, so use a new log name for each run, or `>>` to add to it (as in the `--resume` command below).
 
-On one GPU, use `python finetune.py train ...` instead of `accelerate launch ... finetune.py train ...`. The progress bar shows the loss. With 4 GPUs (8 videos per step), an epoch is 3537 steps in the first run (28300 rows) and 4068 in the second (32550 rows).
+On one GPU, use `python finetune.py train ...` instead of `accelerate launch ... finetune.py train ...`. The progress bar shows the loss.
+
+**The loss log.** Every run (since 2026-12-15) also writes the loss of every training video, one file per GPU:
+`<out>/losses/gpu_<k>.csv`, with columns `epoch, step, gpu, videoid, role, copies, timestep, null_prompt, loss` (the
+same loss that trains: the batch's loss is the mean of its videos'). `--resume` keeps the rows up to the checkpoint it
+continues from and appends. Draw it, in `<out>/losses/`, with
+
+```bash
+python finetune.py losses --out outputs/finetune_v3     # losses_per_epoch, losses_by_copies, losses_by_timestep, losses_summary.csv
+```
+
+The raw loss hardly falls (the model starts from AnimateDiff, and the random timestep decides most of a loss), so the
+figures also show the **relative loss**: each video's loss divided by the mean loss of all videos at the same timesteps
+(bins of 100) in that epoch. Memorized videos falling below 1 while the background stays near it is the model fitting
+the duplicated videos. Videos trained on the empty prompt are left out. The runs before the log (`outputs/finetune`,
+`outputs/finetune_v2_512`) have only the progress bar in their `.log`: one batch's loss per step of the first GPU,
+without the video, so only the overall loss per epoch can be read from it. With 4 GPUs (8 videos per step), an epoch is 3537 steps in the first run (28300 rows) and 4068 in the second (32550 rows).
 In the run of `outputs/finetune` (4 GPUs, the default numbers), a step took about 2.8 s, so every epoch took about 2 h 42 min and the 10 epochs about 27 hours (plus saving the checkpoints). In a 20-step test of
 the second run (2026-12-10), a step took 2.73 s: about 3 h 05 min per epoch, and about 46 hours for its 15 epochs.
 Check the real speed in step 3: decoding many more videos from the network drive can make it slower.
@@ -1620,10 +1636,14 @@ PNG and PDF:
 | `radar_<measure>_<raw\|max>` | one spider plot per method (blue) over no mitigation (dark gray) and the original model (dashed) |
 | `radar_overlay_<measure>_<raw\|max>` | several methods on one spider plot, with no mitigation and the original model: `--overlay` takes any number of methods (a list, `all`, or `''` for none; default `guard,noise,noise_above,sail,sail_above`). A method and its variants (`noise`, `noise_above`; any `<method>_<suffix>`) share one color, the variants dashed or dotted with hollow markers; after eight families the colors repeat with another marker shape |
 | `tradeoff_<measure>` | memorization (x: GSSCD, OFS-3, OFS-3 NMF) against the quality of the memorized samples (y: ViCLIP, FVD with its axis flipped so that up is always better), raw values, one point per method; dashed = real training clips, dotted (`_mean`) = the paper's threshold. In `_mean`, every mean has its confidence interval as bars (GSSCD, OFS and ViCLIP; FVD is not a mean, so it has none) |
+| `tradeoff_copied_mean` | as `tradeoff_mean`, but every column only over the memorized samples that no mitigation copies on its metric (column GSSCD: those with GSSCD ≥ 0.4 without mitigation; OFS-3: OFS-3 > 0.5; OFS-3 NMF: OFS-3 NMF > 0.5), the n in each title. Not every duplicated sample is memorized, and the others have nothing for a method to remove; this shows what happens to the ones that are. Every point (methods, no mitigation, original model), its confidence intervals and the real training clips are over the same samples, so each column has its own n and the columns are not of the same videos |
 | `summary_<measure>` | one point per method: memorization removed (x) against quality kept (y); the goal is (1, 1) |
 | `content_vs_motion_<measure>` | GSSCD (x) against OFS-3 and OFS-3 NMF (y), with an arrow from no mitigation to every method: does it remove content copying, motion copying, or both? In `_mean`, both means of every point have their confidence interval as bars |
 | `scorecard_<measure>` | every method and axis as a cell: the scaled score (color, large number, darker = better) and the raw value (small number), with the two combined scores at the right |
 | `tradeoff_summary.csv` | per measure (`threshold`, `mean`), row (methods, `normal`, `original`, `training`) and axis: the `raw` value, its confidence interval `ci_low`, `ci_high` (at the level `ci_level`) when it is a mean over videos (the mean scores and ViCLIP; empty for the % above the threshold and FVD), the `scaled` value, and `fvd_videos` (`all` or `webvid`, from `--fvd`) |
+| `tradeoff_copied_summary.csv` | the numbers of `tradeoff_copied_mean`: per subset (`copied_on`: the metric the samples are copied on, with its `n` and `n_fvd`, the videos of the FVD, fewer with `--fvd webvid`), row and axis (every mean score, % above every threshold, ViCLIP and FVD of the subset): `raw`, `ci_low`, `ci_high`, `ci_level`; `training` rows: the real clips of the subset |
+
+**Limits of `tradeoff_copied_mean`.** The samples are chosen by no mitigation's own score, so part of its distance to a method is regression to the mean: a sample picked because it scored high is likely to score a bit lower in any changed generation (the original model, generated independently, is the unbiased reference). FVD of a few dozen videos is biased upwards and noisy (it estimates a 400 × 400 covariance): compare FVD only within a column, never with `tradeoff_mean`.
 
 **Limits.** The ViCLIP axis is a ratio of raw cosine similarities, whose floor for unrelated videos is not 0, so it
 understates a loss: SAIL keeps "0.37" of the caption match, which is closer to none. Radar areas depend on the order of

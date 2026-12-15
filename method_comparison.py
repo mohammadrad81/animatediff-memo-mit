@@ -135,18 +135,65 @@ def raw_columns(metrics):
     return [f"{column}_{measure}" for column, _, _ in metrics for measure in MEASURES] + [c for c, _ in QUALITY]
 
 
-def raw_scores(row, metrics, roles, reference, fvd_videos):
+def raw_scores(row, metrics, roles, reference, fvd_videos, memorized=None):
     """The raw values of one row (raw_columns): for each memorization metric, the % of memorized samples above the
     threshold and their mean score; then ViCLIP and FVD of the memorized and of the background samples (FVD only over
-    the fvd_videos)."""
+    the fvd_videos). memorized: the memorized samples to use (default: all of them; copied_masks: a subset)."""
     table, viclip, features = row
-    memorized, background = roles == "memorized", roles == "background"
+    memorized = roles == "memorized" if memorized is None else memorized
+    background = roles == "background"
     out = []
     for column, _, threshold in metrics:
         values = table[column].to_numpy(dtype=float)[memorized]
         out += [100 * above(column, values, threshold).mean(), np.nanmean(values)]
     return out + [viclip[memorized].mean(), frechet_distance(features[memorized & fvd_videos], reference),
                   viclip[background].mean(), frechet_distance(features[background & fvd_videos], reference)]
+
+
+def copied_masks(normal, metrics, roles):
+    """{metric column: the memorized samples that no mitigation copies on that metric}: GSSCD >= its threshold, OFS > its
+    threshold (OFS NMF: a sample with no window left is not counted). Not every duplicated sample is memorized; these
+    are the ones a mitigation has something to remove."""
+    memorized = roles == "memorized"
+    return {column: memorized & above(column, normal[column].to_numpy(dtype=float), threshold)
+            for column, _, threshold in metrics}
+
+
+def copied_panels(rows, metrics, roles, reference, fvd_videos, training, columns, confidence):
+    """One panel per memorization metric for the copied-only trade-off plot, each over its own copied_masks subset:
+    (raw [rows, raw columns], intervals [rows, raw columns, 2], the real training clips {viclip_memorized,
+    fvd_memorized} of the same subset, the subset's mask)."""
+    viclip, features = training
+    panels = []
+    for column, mask in copied_masks(rows["normal"][0], metrics, roles).items():
+        n = int(mask.sum())
+        if n < 2:
+            print(f"copied-only plot: {n} memorized sample above the {column} threshold without mitigation: no panel values")
+        raw = np.array([raw_scores(row, metrics, roles, reference, fvd_videos, mask) if n >= 2
+                        else np.full(len(columns), np.nan) for row in rows.values()])
+        intervals = np.array([mean_intervals(row, metrics, roles, columns, confidence, mask) for row in rows.values()])
+        real = {"viclip_memorized": viclip[mask].mean() if n else np.nan,
+                "fvd_memorized": frechet_distance(features[mask & fvd_videos], reference) if (mask & fvd_videos).sum() >= 2
+                else np.nan}
+        panels.append((raw, intervals, real, mask))
+    return panels
+
+
+def copied_table(panels, names, columns, metrics, confidence, fvd_videos):
+    """tradeoff_copied_summary.csv: per subset (the metric the samples are copied on) and row, the mean memorization
+    scores and quality of the subset, with the intervals of the means; also the real training clips of the subset."""
+    rows = []
+    for (subset, _, _), (raw, intervals, real, mask) in zip(metrics, panels):
+        n, n_fvd = int(mask.sum()), int((mask & fvd_videos).sum())  # n_fvd: the videos of the FVD (--fvd webvid: fewer)
+        for r, name in enumerate(names):
+            for axis in [f"{c}_mean" for c, _, _ in metrics] + [f"{c}_threshold" for c, _, _ in metrics] + \
+                        ["viclip_memorized", "fvd_memorized"]:
+                k = columns.index(axis)
+                rows.append({"copied_on": subset, "n": n, "n_fvd": n_fvd, "name": name, "axis": axis, "raw": raw[r, k],
+                             "ci_low": intervals[r, k, 0], "ci_high": intervals[r, k, 1], "ci_level": confidence})
+        for axis, value in real.items():
+            rows.append({"copied_on": subset, "n": n, "n_fvd": n_fvd, "name": "training", "axis": axis, "raw": value})
+    return pd.DataFrame(rows)
 
 
 def confidence_level(text):
@@ -170,11 +217,13 @@ def mean_interval(values, confidence):
     return values.mean() - half, values.mean() + half
 
 
-def mean_intervals(row, metrics, roles, columns, confidence):
+def mean_intervals(row, metrics, roles, columns, confidence, memorized=None):
     """[raw columns, 2]: the interval of every raw value that is a mean over videos (the mean GSSCD and OFS scores of the
-    memorized samples, the mean ViCLIP of each group); NaN for the others (% above the threshold, FVD: not a mean)."""
+    memorized samples, the mean ViCLIP of each group); NaN for the others (% above the threshold, FVD: not a mean).
+    memorized: as in raw_scores."""
     table, viclip, _ = row
-    memorized, background = roles == "memorized", roles == "background"
+    memorized = roles == "memorized" if memorized is None else memorized
+    background = roles == "background"
     out = np.full((len(columns), 2), np.nan)
     for column, _, _ in metrics:
         out[columns.index(f"{column}_mean")] = mean_interval(table[column].to_numpy(dtype=float)[memorized], confidence)
@@ -458,19 +507,26 @@ def interval_bars(ax, x, y, x_ci, y_ci, color):
     return along + ([(x, y_ci[0] + s * (y_ci[1] - y_ci[0])) for s in t] if yerr else [])
 
 
-def plot_tradeoff_grid(raw, intervals, note_ci, names, columns, metrics, training, measure, plt, hide_original=False):
+def plot_tradeoff_grid(raw, intervals, note_ci, names, columns, metrics, training, measure, plt, hide_original=False,
+                       panels=None):
     """Memorization (x, one column per metric) against quality (y: ViCLIP and FVD) of the memorized samples, one point
     per row (methods, no mitigation, original model). With the mean scores, every mean has its confidence interval
     (FVD is not a mean: no interval). hide_original: no point for the original model (far from the others, it
-    stretches the axes); it is still the reference of the scores elsewhere."""
+    stretches the axes); it is still the reference of the scores elsewhere. panels (copied_panels): every column over
+    its own subset, the memorized samples that no mitigation copies on that column's metric (raw, intervals and
+    training are then taken from the panels)."""
     from matplotlib.lines import Line2D
-    point = raw
+    if panels is None:
+        panels = [(raw, intervals, training, None)] * len(metrics)
+    copied = panels[0][3] is not None
+    who = "Copied samples" if copied else "Memorized samples"
     shown = [i for i, name in enumerate(names) if not (hide_original and name == "original")]
     bars = {}  # (row, column of the panels): points along the interval bars of that panel
     fig, axes = plt.subplots(2, len(metrics), figsize=(5.6 * len(metrics), 10), squeeze=False)
     quality = [("viclip_memorized", "Mean ViCLIP\n(higher is better)", True),
                ("fvd_memorized", "FVD\n(lower is better: axis flipped)", False)]
     for c, (column, title, threshold) in enumerate(metrics):
+        point, intervals, training, mask = panels[c]
         kx = columns.index(f"{column}_{measure}")
         for r, (y_column, y_title, higher) in enumerate(quality):
             ax = axes[r][c]
@@ -491,11 +547,14 @@ def plot_tradeoff_grid(raw, intervals, note_ci, names, columns, metrics, trainin
                 ax.invert_yaxis()
             ax.margins(x=0.12, y=0.12)
             if r == 0:
-                ax.set_title(title, loc="left")
+                short = title.split(' (')[0].replace(' with natural motion filter', ' NMF')
+                rule = f"{short} {'≥' if column == 'gsscd' else '>'} {threshold:g}"
+                ax.set_title(title + (f"\nn = {int(mask.sum())} copied without mitigation ({rule})" if copied else ""),
+                             loc="left")
             if c == 0:
-                ax.set_ylabel(f"Memorized samples: {y_title}")
-            ax.set_xlabel("Memorized samples above the threshold (%)" if measure == "threshold"
-                          else f"Memorized samples: mean {title.split(' (')[0].replace(' with natural motion filter', ' NMF')}")
+                ax.set_ylabel(f"{who}: {y_title}")
+            ax.set_xlabel(f"{who} above the threshold (%)" if measure == "threshold"
+                          else f"{who}: mean {title.split(' (')[0].replace(' with natural motion filter', ' NMF')}")
     handles = [Line2D([], [], marker="o", linestyle="", color=METHOD_COLOR, markersize=9, label="Mitigation method"),
                Line2D([], [], marker="o", linestyle="", color=NO_MITIGATION_COLOR, markersize=9, label="No mitigation"),
                Line2D([], [], marker="o", linestyle="", color=ORIGINAL_COLOR, markersize=9, label="Original model"),
@@ -508,9 +567,14 @@ def plot_tradeoff_grid(raw, intervals, note_ci, names, columns, metrics, trainin
     note = "Better = left (less copying) and up (better quality)."
     if measure == "mean":
         note += " " + note_ci.replace(").", "; FVD is not a mean: none).")
+    if copied:  # every column has its own videos: the scores of different columns are not of the same samples
+        note += ("\nEach column: only the memorized samples that no mitigation copies on its metric (n in the title); "
+                 "every point and the real training clips are over those samples. FVD of few videos is biased upwards: "
+                 "compare it within a column only.")
     fig.text(0.5, 0.035, note, ha="center", fontsize=10, color=MUTED)
-    fig.tight_layout(rect=(0, 0.07, 1, 1))
+    fig.tight_layout(rect=(0, 0.09 if copied else 0.07, 1, 1))
     for c, (column, _, _) in enumerate(metrics):  # after the layout: the labels are placed in screen space
+        point = panels[c][0]
         kx = columns.index(f"{column}_{measure}")
         for r, (y_column, _, _) in enumerate(quality):
             ky = columns.index(y_column)
@@ -725,12 +789,22 @@ def run(args):
                           for row in rows.values()])  # [rows, columns, 2]
     scaled = {measure: normalized(raw, names, columns, metrics, measure) for measure in MEASURES}
     note_ci = interval_note(args.confidence, int((roles == "memorized").sum()))  # caption of the interval bars
+    # The copied-only trade-off plot: per metric, the memorized samples above its threshold without mitigation.
+    copied = copied_panels(rows, metrics, roles, reference, fvd_videos, training, columns, args.confidence)
+    counts = [int(mask.sum()) for *_, mask in copied]
+    note_copied = (f"Bars: {args.confidence:.0%} confidence interval of each mean (t-interval over the videos: "
+                   f"{' / '.join(map(str, counts))} copied samples in the columns, for OFS NMF only those with a window left).")
+    print("memorized samples copied without mitigation (above the threshold): " +
+          ", ".join(f"{column} {n}" for (column, _, _), n in zip(metrics, counts)))
 
     os.makedirs(args.save_to, exist_ok=True)
     summary = summary_table(raw, intervals, args.confidence, scaled, names, columns, metrics, training, reference, roles,
                             fvd_videos)
     summary["fvd_videos"] = args.fvd  # which videos the FVD values are of: all, or the WebVid ones only
     summary.to_csv(os.path.join(args.save_to, "tradeoff_summary.csv"), index=False, float_format="%.4g")
+    copied_summary = copied_table(copied, names, columns, metrics, args.confidence, fvd_videos)
+    copied_summary["fvd_videos"] = args.fvd
+    copied_summary.to_csv(os.path.join(args.save_to, "tradeoff_copied_summary.csv"), index=False, float_format="%.4g")
     table = summary[summary["name"] != "training"].pivot_table(index=["measure", "name"], columns="axis", values="scaled", sort=False)
     with pd.option_context("display.width", 250, "display.max_columns", None, "display.max_rows", None):
         print(table.round(2).to_string())
@@ -750,6 +824,9 @@ def run(args):
                                                                                    scaling, plt)
         figures[f"tradeoff_{measure}"] = plot_tradeoff_grid(raw, intervals, note_ci, names, columns, metrics,
                                                             training_raw, measure, plt, args.hide_original)
+        if measure == "mean":  # the same, each column over the samples that no mitigation copies on its metric
+            figures["tradeoff_copied_mean"] = plot_tradeoff_grid(None, None, note_copied, names, columns, metrics, None,
+                                                                 measure, plt, args.hide_original, panels=copied)
         figures[f"summary_{measure}"] = plot_summary(s, names, measure, plt)
         for family in THRESHOLD_FAMILIES:
             thresholds = plot_thresholds(raw, intervals, note_ci, scaled, names, columns, metrics, measure,
@@ -764,7 +841,7 @@ def run(args):
             fig.text(0.995, 0.999, "FVD: WebVid videos only, against the WebVid reference videos", ha="right",
                      va="top", fontsize=9, color=MUTED)  # top right: the titles are on the left
     save_figures(figures, args.save_to, None, plt)
-    print(f"-> {args.save_to}: tradeoff_summary.csv")
+    print(f"-> {args.save_to}: tradeoff_summary.csv, tradeoff_copied_summary.csv")
 
 
 def main():

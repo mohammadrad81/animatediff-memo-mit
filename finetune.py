@@ -18,9 +18,11 @@ Steps (README section 10):
   python finetune.py caption-ucf101 --shard k/4   captions for the chosen UCF-101 clips (a vision-language model)
   python finetune.py build                        the table: the copies of every video, and the FVD reference
   python finetune.py latents --size 512 --shard k/4   optional: encode every video once with the VAE (train --latents)
-  accelerate launch ... finetune.py train         fine-tune the UNet
+  accelerate launch ... finetune.py train         fine-tune the UNet (and log every video's loss: <out>/losses)
+  python finetune.py losses --out <run>          figures of that loss log: memorized against background videos
 """
 import argparse
+import csv
 import glob
 import json
 import os
@@ -593,22 +595,26 @@ class FineTuneDataset(torch.utils.data.Dataset):
         table = table.loc[table.index.repeat(table["copies"])]
         self.videoids = table["videoid"].tolist()
         self.captions = table["caption"].tolist()
+        self.roles, self.copies = table["role"].tolist(), table["copies"].tolist()  # for the loss log
 
     def __len__(self):
         return len(self.videoids)
 
     def __getitem__(self, i):
+        """(video or latents, token ids, i: the row, which the loss log turns into the video, its role and copies)."""
         if self.args.latents:
-            return torch.from_numpy(np.load(latent_file(self.args, self.videoids[i]))), tokenize(self.tokenizer, self.captions[i])
+            return (torch.from_numpy(np.load(latent_file(self.args, self.videoids[i]))),
+                    tokenize(self.tokenizer, self.captions[i]), i)
         # Center crop and resize; the [0, 1] pixels become [-1, 1], which is what the VAE takes.
         clip = read_clip(clip_file(self.args, self.videoids[i]))
         video = square(clip, self.args.size, crop=True).permute(1, 0, 2, 3) * 2 - 1  # [3, frames, size, size]
-        return video, tokenize(self.tokenizer, self.captions[i])
+        return video, tokenize(self.tokenizer, self.captions[i]), i
 
 
 class AnimateDiffForTraining(torch.nn.Module):
     """The three networks of AnimateDiff as one module, so that they move to the GPU together. Only the UNet trains.
-    forward() returns the diffusion loss of a batch. use_vae=False (train --latents): the batches are precomputed
+    forward() returns the diffusion loss of a batch, and for the loss log the loss of every video of the batch and its
+    timestep. use_vae=False (train --latents): the batches are precomputed
     latents, and the VAE stays out of the module, so it does not take GPU memory."""
 
     def __init__(self, pipe, use_vae=True):
@@ -646,7 +652,10 @@ class AnimateDiffForTraining(torch.nn.Module):
         #    recomputing whole blocks instead of single layers does not fit at 512x512).
         with checkpointed_layers(self.unet):
             prediction = self.unet(noisy, t, encoder_hidden_states=text).sample
-        return F.mse_loss(prediction.float(), noise.float())
+        loss = F.mse_loss(prediction.float(), noise.float())  # computed as before the loss log, so training is unchanged
+        with torch.no_grad():  # the same loss per video (their mean is `loss`), only to be logged
+            per_video = (prediction.float() - noise.float()).pow(2).flatten(1).mean(1)
+        return loss, per_video, t
 
 
 def latest_checkpoint(out):
@@ -654,6 +663,145 @@ def latest_checkpoint(out):
     writes, so a checkpoint that was cut off while saving does not count."""
     files = glob.glob(os.path.join(out, "epoch_*", "training_state.pt"))
     return max((int(os.path.basename(os.path.dirname(f)).split("_")[1]) for f in files), default=None)
+
+
+LOSS_COLUMNS = ["epoch", "step", "gpu", "videoid", "role", "copies", "timestep", "null_prompt", "loss"]
+
+
+class LossLog:
+    """Rows of the loss log, written as they come (line-buffered: a run that stops keeps what it logged)."""
+
+    def __init__(self, file):
+        self.file, self.writer = file, csv.writer(file)
+
+    def writerow(self, row):
+        self.writer.writerow(row)
+
+
+def open_loss_log(args, gpu, resumed_epoch):
+    """<out>/losses/gpu_<k>.csv, one file per GPU (no communication between them): one row per training video of a batch,
+    LOSS_COLUMNS: the epoch, the batch number (`step`, counted over the run), the video, its role and copies, the
+    diffusion timestep, whether it was trained on the empty prompt, and its loss (the MSE of the predicted noise, the
+    same loss that trains; the batch's loss is the mean of its videos'). Read them with `finetune.py losses`.
+    resumed_epoch: --resume from that epoch's checkpoint: the rows of later epochs (of a run cut off in the middle of an
+    epoch) are dropped, as they are trained again; None: a new run, a new file."""
+    folder = os.path.join(args.out, "losses")
+    os.makedirs(folder, exist_ok=True)
+    path_ = os.path.join(folder, f"gpu_{gpu}.csv")
+    if resumed_epoch is not None and os.path.exists(path_):
+        kept = pd.read_csv(path_, keep_default_na=False, dtype={"videoid": str})
+        kept[kept["epoch"] <= resumed_epoch].to_csv(path_, index=False)
+        file = open(path_, "a", newline="", buffering=1)
+    else:  # a new run (or a run from before the loss log existed: its earlier epochs have no losses)
+        file = open(path_, "w", newline="", buffering=1)
+        csv.writer(file).writerow(LOSS_COLUMNS)
+    return LossLog(file)
+
+
+def run_losses(args):
+    """Figures of the loss log of a run (<out>/losses/gpu_*.csv, written by `train`), in <out>/losses:
+      losses_per_epoch     the mean loss per epoch of the memorized and the background videos, raw (left) and relative
+                           (right): each video's loss divided by the mean loss of all videos at the same timesteps in
+                           that epoch (bins of --timestep-bin), as the timestep decides most of a loss. 1 = average;
+                           memorized below background = the model fits the duplicated videos better than the others.
+      losses_by_copies     the relative loss of the last epoch per group of copies (background first)
+      losses_by_timestep   the mean loss per timestep bin in the last epoch, memorized and background
+    Rows trained on the empty prompt are left out (the caption plays no part in them). The intervals are t-intervals
+    over the logged videos (--confidence). -> also losses_summary.csv (per epoch and role)."""
+    from scipy.stats import t as student
+    from memorization_eval import BACKGROUND_COLOR, GRID, INK, MEMORIZED_COLOR, MUTED, pyplot, save_figures
+    files = sorted(glob.glob(os.path.join(args.out, "losses", "gpu_*.csv")))
+    if not files:
+        raise SystemExit(f"no loss log in {args.out}/losses: only runs trained since the loss log existed have one")
+    log = pd.concat([pd.read_csv(f, keep_default_na=False, dtype={"videoid": str}) for f in files], ignore_index=True)
+    total = len(log)
+    log = log[log["null_prompt"] == 0].copy()
+    print(f"{total} logged videos from {len(files)} GPU(s), {total - len(log)} on the empty prompt left out; "
+          f"epochs {log['epoch'].min()}-{log['epoch'].max()}")
+    log["bin"] = log["timestep"] // args.timestep_bin
+    log["relative"] = log["loss"] / log.groupby(["epoch", "bin"])["loss"].transform("mean")
+
+    def interval(values):
+        n = len(values)
+        half = student.ppf((1 + args.confidence) / 2, n - 1) * values.std(ddof=1) / np.sqrt(n) if n > 1 else np.nan
+        return values.mean(), half, n
+
+    summary = pd.DataFrame([{"epoch": e, "role": role, "n": interval(g["loss"])[2],
+                             **{f"{c}_{k}": v for c in ("loss", "relative")
+                                for k, v in zip(("mean", "ci_half"), interval(g[c])[:2])}}
+                            for (e, role), g in log.groupby(["epoch", "role"])])
+    plt = pyplot()
+    colors = {"memorized": MEMORIZED_COLOR, "background": BACKGROUND_COLOR}
+    note = (f"Bars: {args.confidence:.0%} t-interval over the logged videos. Videos trained on the empty prompt are "
+            "left out.")
+
+    def style(ax):
+        ax.grid(color=GRID, linewidth=0.8)
+        ax.set_axisbelow(True)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+
+    figures = {}
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4.8))
+    for ax, column, label in [(axes[0], "loss", "Mean loss (MSE of the noise)"),
+                              (axes[1], "relative", "Relative loss (1 = mean at the same timesteps)")]:
+        for k, role in enumerate(["background", "memorized"]):
+            part = summary[summary["role"] == role]
+            ax.errorbar(part["epoch"] + (k - 0.5) * 0.08, part[f"{column}_mean"], yerr=part[f"{column}_ci_half"],
+                        fmt="o-", color=colors[role], linewidth=2, markersize=7, capsize=3, markeredgecolor="white",
+                        label=f"{role.capitalize()} videos")
+        if column == "relative":
+            ax.axhline(1, color=MUTED, linestyle="--", linewidth=1)
+        ax.set_xlabel("Epoch")
+        ax.set_ylabel(label)
+        ax.set_xticks(sorted(log["epoch"].unique()))
+        style(ax)
+    axes[0].set_title("Training loss per epoch", loc="left", color=INK)
+    axes[1].set_title("Loss relative to the same timesteps", loc="left", color=INK)
+    axes[0].legend(frameon=False)
+    fig.text(0.01, 0.005, note, fontsize=9, color=MUTED)
+    fig.tight_layout(rect=(0, 0.04, 1, 1))
+    figures["losses_per_epoch"] = fig
+
+    last = log[log["epoch"] == log["epoch"].max()]
+    levels = np.array_split(np.sort(last.loc[last["role"] == "memorized", "copies"].unique()), args.bins)
+    groups = [("Background\n(1 copy)", last["role"] == "background")] + \
+             [(f"{l[0]}–{l[-1]}" if len(l) > 1 else f"{l[0]}", (last["role"] == "memorized") & last["copies"].isin(l)) for l in levels if len(l)]
+    fig, ax = plt.subplots(figsize=(8, 4.8))
+    for x, (name, members) in enumerate(groups):
+        mean, half, n = interval(last.loc[members, "relative"])
+        ax.errorbar([x], [mean], yerr=[half], fmt="o", color=BACKGROUND_COLOR if x == 0 else MEMORIZED_COLOR,
+                    markersize=8, capsize=4, markeredgecolor="white")
+        ax.annotate(f"n = {n}", (x, mean), textcoords="offset points", xytext=(8, 0), va="center", fontsize=9, color=MUTED)
+    ax.axhline(1, color=MUTED, linestyle="--", linewidth=1)
+    ax.set_xticks(range(len(groups)), [g[0] for g in groups])
+    ax.set_xlabel("Copies in the training table")
+    ax.set_ylabel("Relative loss (1 = mean at the same timesteps)")
+    ax.set_title(f"Relative loss by copies, epoch {last['epoch'].max()}", loc="left", color=INK)
+    style(ax)
+    fig.text(0.01, 0.005, note, fontsize=9, color=MUTED)
+    fig.tight_layout(rect=(0, 0.05, 1, 1))
+    figures["losses_by_copies"] = fig
+
+    fig, ax = plt.subplots(figsize=(8, 4.8))
+    for role in ["background", "memorized"]:
+        part = last[last["role"] == role].groupby("bin")["loss"]
+        centers = (part.mean().index + 0.5) * args.timestep_bin
+        ax.plot(centers, part.mean(), "o-", color=colors[role], linewidth=2, markersize=6, label=f"{role.capitalize()} videos")
+    ax.set_yscale("log")
+    ax.set_xlabel("Diffusion timestep (0 = clean, 999 = pure noise)")
+    ax.set_ylabel("Mean loss (log scale)")
+    ax.set_title(f"Loss by timestep, epoch {last['epoch'].max()}", loc="left", color=INK)
+    ax.legend(frameon=False)
+    style(ax)
+    fig.tight_layout()
+    figures["losses_by_timestep"] = fig
+
+    folder = os.path.join(args.out, "losses")
+    summary.to_csv(os.path.join(folder, "losses_summary.csv"), index=False, float_format="%.5g")
+    with pd.option_context("display.width", 200):
+        print(summary.round(5).to_string(index=False))
+    save_figures(figures, folder, None, plt)
 
 
 def run_train(args):
@@ -770,18 +918,20 @@ def run_train(args):
         np.random.set_state(rng["numpy"])
         torch.set_rng_state(rng["torch"])
         torch.cuda.set_rng_state(rng["cuda"])
+    losses = open_loss_log(args, accelerator.process_index, last_epoch if args.resume else None)
 
     for epoch in range(first_epoch, args.epochs + 1):
         bar = tqdm(loader, desc=f"epoch {epoch}/{args.epochs}", disable=not accelerator.is_main_process)
-        for video, tokens in bar:
+        for video, tokens, rows in bar:
             # Sometimes train on the empty prompt, as AnimateDiff did: classifier-free guidance needs it.
-            tokens[torch.rand(len(tokens), device=tokens.device) < args.null_prompt] = empty_prompt
+            null = torch.rand(len(tokens), device=tokens.device) < args.null_prompt
+            tokens[null] = empty_prompt
             # With --grad-accum k, accumulate() skips the synchronization of the GPUs and optimizer.step() /
             # zero_grad() do nothing for k - 1 batches; backward() divides the loss by k, so the update uses the mean
             # gradient of the k batches. The last update of an epoch may have fewer batches (accelerate updates at the
             # end of the data). With k = 1 this is the same training as before the option existed.
             with accelerator.accumulate(model):
-                loss = model(video, tokens)
+                loss, per_video, timesteps = model(video, tokens)
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
                     accelerator.clip_grad_norm_(model.parameters(), 1.0)  # as in AnimateDiff's training
@@ -789,12 +939,16 @@ def run_train(args):
                 optimizer.zero_grad()
             step += 1  # batches, not weight updates
             bar.set_postfix(loss=f"{loss.item():.4f}")
+            for r, value, timestep, empty in zip(rows.tolist(), per_video.tolist(), timesteps.tolist(), null.tolist()):
+                losses.writerow([epoch, step, accelerator.process_index, dataset.videoids[r], dataset.roles[r],
+                                 dataset.copies[r], timestep, int(empty), f"{value:.6g}"])
             if step == args.max_steps:
                 break
         if step == args.max_steps:  # (a short test run)
             break
         if epoch % args.save_every == 0:
             save_checkpoint(epoch)  # memorization can be measured after each of them, and --resume continues from the last
+    losses.file.close()
     save("final")
     accelerator.print(f"peak GPU memory: {torch.cuda.max_memory_allocated() / 1e9:.1f} GB")
     accelerator.end_training()
@@ -865,6 +1019,12 @@ def main():
     t.add_argument("--workers", type=int, default=8, help="processes decoding the videos, per GPU")
     t.add_argument("--seed", type=int, default=0, help="the same seed, GPUs and settings give the same weights")
 
+    ls = sub.add_parser("losses", help="figures of the loss log of a run (<out>/losses), memorized against background")
+    ls.add_argument("--out", required=True, help="the --out of the training run, e.g. outputs/finetune_v3")
+    ls.add_argument("--timestep-bin", type=int, default=100, help="width of the timestep bins of the relative loss")
+    ls.add_argument("--bins", type=int, default=5, help="groups of copies in losses_by_copies")
+    ls.add_argument("--confidence", type=float, default=0.95, help="level of the intervals")
+
     lt = sub.add_parser("latents", help="encode every video of the table once with the VAE, for `train --latents`")
     lt.add_argument("--table", default="data/finetune_v2/finetune.csv", help="the table written by `build`")
     lt.add_argument("--size", type=int, default=256, help="the --size of the training")
@@ -874,7 +1034,7 @@ def main():
     args = parser.parse_args()
     {"select": run_select, "prepare-openvid": run_prepare_openvid, "prepare-ucf101": run_prepare_ucf101,
      "select-reference": run_select_reference, "choose": run_choose, "caption-ucf101": run_caption_ucf101,
-     "build": run_build, "latents": run_latents, "train": run_train}[args.command](args)
+     "build": run_build, "latents": run_latents, "train": run_train, "losses": run_losses}[args.command](args)
 
 
 if __name__ == "__main__":
