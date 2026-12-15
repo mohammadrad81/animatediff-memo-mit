@@ -29,12 +29,14 @@ from tqdm import tqdm
 
 from finetune import read_clip
 from memorization_eval import (BACKGROUND_COLOR, DEFAULT_EXPERIMENTS, EXPERIMENTS, GRID, INK, MEMORIZED_COLOR, MUTED, NO_MITIGATION_COLOR,
-                               ORIGINAL_COLOR, ORIGINAL_DEFAULT, experiment_label, experiment_list, is_experiment, pyplot, read_sheet as read_prompts, result_file,
-                               save_figures)
-from video_sources import add_source_args, clip_file, source_of
+                               ORIGINAL_COLOR, evaluation_folder, experiment_label, experiment_list, is_experiment, original_folder, pyplot,
+                               read_sheet as read_prompts, result_file, save_figures)
+from video_sources import SOURCE_NAMES, SOURCES, add_source_args, clip_file, source_of
 from webvid import gif_frames, square
 
-VIDEO_SIZE = 256  # the size of the fine-tuning and of the generated videos; the real clips are cropped and resized to it
+# Every video, generated (also at 512x512) or real, is resized to this size before scoring, so that all are scored
+# alike; I3D and ViCLIP then resize it to 224x224 themselves. The real clips are center-cropped first.
+VIDEO_SIZE = 256
 
 # I3D of StyleGAN-V, and its checksum (the file has been downloaded from this address on 2026-11-16).
 I3D_URL = "https://www.dropbox.com/s/ge9e5ujwgetktms/i3d_torchscript.pt?dl=1"
@@ -191,8 +193,11 @@ def run_reference(args):
     videos get with this many videos). The reference is either --reference-table (fvd_reference.csv of `finetune.py
     build`: real videos the fine-tuning never saw) or, without it, as for the first fine-tuning: --size random
     background clips of --table, but not the evaluated ones (so that a copy of its own training clip does not lower FVD)."""
-    os.makedirs(args.save_to, exist_ok=True)
     sheet = read_sheet(args)
+    if not args.reference_table and (sheet["source"] != "webvid").any():
+        raise SystemExit("prompts.csv has OpenVid-1k / UCF-101 videos (the second fine-tuning): give its FVD reference, the "
+                         "videos never trained on, with --reference-table data/finetune_v2/fvd_reference.csv")
+    os.makedirs(args.save_to, exist_ok=True)
     if args.reference_table:
         reference = pd.read_csv(args.reference_table, keep_default_na=False, dtype={"videoid": str})
         if reference["videoid"].isin(sheet["videoid"]).any():
@@ -290,21 +295,31 @@ def quality_summary(results, reference, reference_sources):
     mitigation (the same caption and seed, so each video against its own twin) with the Wilcoxon p-value, and the
     share of memorized samples copied (GSSCD). When the videos come from several sources, also fvd_webvid: the FVD of
     the group's WebVid videos against the WebVid videos of the reference only (the other sources are a small part of
-    the reference, so the main FVD mostly measures how WebVid-like the videos are)."""
+    the reference, so the main FVD mostly measures how WebVid-like the videos are), and the memorized and background
+    samples of every source as groups of their own ("Memorized samples · UCF-101", ...), with ViCLIP only: an FVD of
+    50 videos would be too noisy."""
     from scipy.stats import wilcoxon
     rows = []
     normal = results.get("normal", (None,))[0]
     mixed = len(set(reference_sources)) > 1
     for name, (table, features, copied) in results.items():
-        webvid = (table["videoid"].map(source_of) == "webvid").to_numpy()
-        for group, role in GROUPS:
-            members = ((table["role"] == role) if role else pd.Series(True, index=table.index)).to_numpy()
+        sources = table["videoid"].map(source_of)
+        webvid = (sources == "webvid").to_numpy()
+        groups = [(group, ((table["role"] == role) if role else pd.Series(True, index=table.index)).to_numpy(), True)
+                  for group, role in GROUPS]
+        if sources.nunique() > 1:
+            groups += [(f"{group} · {SOURCE_NAMES[source]}", ((table["role"] == role) & (sources == source)).to_numpy(), False)
+                       for group, role in GROUPS if role for source in SOURCES]
+        for group, members, with_fvd in groups:
+            if not members.any():
+                continue
             similarity = table.loc[members, "viclip"]
             row = {"name": name, "group": group, "videos": int(members.sum()),
-                   "fvd": frechet_distance(features[members], reference)}
+                   "fvd": frechet_distance(features[members], reference) if with_fvd else np.nan}
             if mixed:
                 row["webvid_videos"] = int((members & webvid).sum())
-                row["fvd_webvid"] = frechet_distance(features[members & webvid], reference[reference_sources == "webvid"])
+                row["fvd_webvid"] = (frechet_distance(features[members & webvid], reference[reference_sources == "webvid"])
+                                     if with_fvd else np.nan)
             row.update(viclip_mean=similarity.mean(), viclip_std=similarity.std())
             if normal is not None and name not in ("normal", "training"):
                 change = similarity.to_numpy() - normal.loc[members, "viclip"].to_numpy()
@@ -320,7 +335,7 @@ def plot_quality_bars(summary, plt):
     names = list(dict.fromkeys(summary["name"]))
     x = np.arange(len(names))
     fig, axes = plt.subplots(2, 1, figsize=(max(9, 1.55 * len(names)), 8.6), sharex=True)
-    for ax, (column, title) in zip(axes, [("fvd", "FVD against real WebVid clips (lower = more realistic)"),
+    for ax, (column, title) in zip(axes, [("fvd", "FVD against the real reference clips (lower = more realistic)"),
                                           ("viclip_mean", "Mean ViCLIP similarity to the caption (higher = matches the caption better)")]):
         for offset, group, color in [(-0.19, "Memorized samples", MEMORIZED_COLOR), (0.19, "Background samples", BACKGROUND_COLOR)]:
             values = [summary.loc[(summary["name"] == n) & (summary["group"] == group), column].iloc[0] for n in names]
@@ -404,7 +419,9 @@ def main():
     parser = argparse.ArgumentParser(description="FVD and ViCLIP similarity of the videos of memorization_eval.py")
     parser.add_argument("--root", default="data/webvid", help="the WebVid folder of webvid.py (where the videos are)")
     parser.add_argument("--out", default="outputs/finetune_eval", help="folder of prompts.csv and the generated videos")
-    parser.add_argument("--save-to", default="outputs/finetune_quality", help="folder of the reference, the table and the figures")
+    parser.add_argument("--save-to", default=None,
+                        help="folder of the reference, the table and the figures (default: --out with _eval -> _quality, "
+                             "e.g. outputs/finetune_quality)")
     parser.add_argument("--i3d", default="data/webvid/models/fvd/i3d_torchscript.pt", help="I3D network; downloaded if missing")
     add_source_args(parser)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -426,11 +443,14 @@ def main():
 
     s = sub.add_parser("summary", help="FVD, ViCLIP and the memorization of every method: table and figures")
     s.add_argument("--experiments", default=DEFAULT_EXPERIMENTS, help="experiments in --out to include")
-    s.add_argument("--original", default=ORIGINAL_DEFAULT,
-                   help="folder of the original model's videos, included if measured ('' = leave out)")
+    s.add_argument("--original", default=None,
+                   help="folder of the original model's videos, included if measured ('' = leave out; default: <out>_original)")
     s.add_argument("--gsscd-threshold", type=float, default=0.4, help="GSSCD from which a sample counts as copied")
 
     args = parser.parse_args()
+    args.save_to = args.save_to or evaluation_folder(args.out, "quality")  # the defaults follow --out
+    if args.command == "summary" and args.original is None:
+        args.original = original_folder(args.out)
     {"check-viclip": run_check_viclip, "reference": run_reference, "metrics": run_metrics,
      "summary": run_summary}[args.command](args)
 

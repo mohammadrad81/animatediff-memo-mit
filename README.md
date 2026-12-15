@@ -946,7 +946,7 @@ There are two fine-tunings:
 | | data | model | evaluated in |
 |---|---|---|---|
 | **first** (2026-11) | WebVid-10M only: 23000 background + 200 memorized, 10 epochs | `outputs/finetune` | `outputs/finetune_eval*`, steps 5–9 below |
-| **second** (2026-12) | WebVid-10M, OpenVid-1k and UCF-101: 24600 background + 300 memorized, 15 epochs; FVD against videos never trained on | `outputs/finetune_v2` | `outputs/finetune_v2_eval*`, "The second fine-tuning, step by step" below |
+| **second** (2026-12) | WebVid-10M, OpenVid-1k and UCF-101: 24600 background + 300 memorized, 10 epochs at 512×512; FVD against videos never trained on | `outputs/finetune_v2_512` (a 256×256 run, `outputs/finetune_v2`, was stopped after 4 epochs) | `outputs/finetune_v2_512_eval*`, "The second fine-tuning, step by step" below |
 
 #### The dataset (second fine-tuning)
 
@@ -1049,8 +1049,17 @@ source /storage/Rad/venv_cu126/bin/activate
 ```
 
 Steps 1–9 below are **the first fine-tuning** (WebVid only), as it was run. For the second one, the data steps are
-different and every command takes the `_v2` folders: see "The second fine-tuning, step by step" after step 9. Steps 3–4
-(training), the metrics and the figures work the same way for both.
+different and every command takes the `_v2_512` folders: see "The second fine-tuning, step by step" after step 9. Steps
+3–4 (training), the metrics and the figures work the same way for both.
+
+**Output folders follow `--out`.** Every evaluation keeps its videos and per-video results in one folder (`--out`, e.g.
+`outputs/finetune_eval`), and the summaries of the later steps go to folders named after it: the `_eval` at the end of
+`--out` is replaced by `_compare`, `_mitigation`, `_quality` or `_tradeoff`, and the original model's videos of the same
+captions are expected in `<out>_original`. So the defaults of the first run are `outputs/finetune_compare`,
+`outputs/finetune_mitigation`, `outputs/finetune_quality`, `outputs/finetune_tradeoff` and `outputs/finetune_eval_original`,
+and with `--out outputs/finetune_v2_512_eval` the second run's results go to `outputs/finetune_v2_512_compare`, ...,
+never into the first run's folders. `--save-to`, `--original` (and `--quality` of `method_comparison.py`) still choose
+other folders.
 
 **1. Draw 25000 random candidates** (more than needed: about 7% of the links are dead), and **download them** (about 56 GB).
 The download can be stopped and started again:
@@ -1223,7 +1232,10 @@ python memorization_eval.py compare     # writes outputs/finetune_compare/
 In the original model's figures, "memorized" and "background" are only the names of the two groups of captions: for
 that model, both groups are ordinary WebVid samples, so it should score them alike.
 
-`compare` (options `--finetuned`, `--original`, `--save-to`, `--groups`, `--bins`, the thresholds) writes to `outputs/finetune_compare/`.
+`compare` (options `--finetuned`, default `--out`; `--original`, default `<finetuned>_original`; `--save-to`, `--groups`,
+`--bins`, the thresholds) writes to `outputs/finetune_compare/` (`--save-to`; by default the `--finetuned` folder with
+`_eval` replaced by `_compare`). In the first run, `outputs/finetune_compare/` was made with
+`--original outputs/finetune_eval_original512` and `outputs/finetune_compare_orig256/` with the default.
 In its figures, **gray is the original model**, and the fine-tuned model keeps the colors of the other figures (blue memorized,
 orange background):
 
@@ -1236,7 +1248,7 @@ orange background):
 | `compare_bins_gsscd`, `compare_bins_ofs_3`, `compare_bins_ofs_3_nmf` | does more duplication give more memorization? One figure per metric: the scores per bin of copies (`--bins`, default 10: 2–6, 7–11, ..., 47–51), original box (gray, left) next to fine-tuned box (colored, right), every video as a dot |
 | `paired_metrics.csv` | one row per video with the scores of both models (`gsscd_original`, `gsscd_finetuned`, ...) |
 | `compare_bins.csv` | the numbers of the `compare_bins_*` figures: per bin and metric, both models' videos with a score, mean, median and % above the threshold (of all the videos of the bin: with the filter, a video with no window left counts as not memorized, as in the share figures) |
-| `compare_summary.csv` | per group and metric: both means, the mean change, both shares above the threshold, how many twins went up, and the Wilcoxon signed-rank p-value of the change (is it larger than chance?) |
+| `compare_summary.csv` | per group and metric: both means, the mean change, both shares above the threshold, how many twins went up, and the Wilcoxon signed-rank p-value of the change (is it larger than chance?). With several sources (second fine-tuning), also every role per source as a group of its own (`Background · UCF-101`, `All memorized · OpenVid-1k`, ...) |
 
 With the filter, a video is compared only where both models' videos have a window left, so those numbers cover fewer videos.
 
@@ -1279,15 +1291,17 @@ clip is read and measured once for all the methods. `plot --experiment <method>`
 method in `outputs/finetune_eval/plots_<method>/`.
 
 `mitigation` puts all the methods together (options `--experiments`, `--original`, `--save-to`, `--groups`, the thresholds). It
-draws the original model too, as the reference, if `outputs/finetune_eval_original/metrics.csv` exists (`--original ''` to leave
-it out). A method works if the memorized samples are copied less than without mitigation, ideally as rarely as by the
+draws the original model too, as the reference, if `<out>_original/metrics.csv` exists (here
+`outputs/finetune_eval_original`; another folder with `--original`, `--original ''` to leave it out), and writes to
+`--save-to`, by default `--out` with `_eval` replaced by `_mitigation`. In the first run, `outputs/finetune_mitigation/`
+was made with `--original outputs/finetune_eval_original512`. A method works if the memorized samples are copied less than without mitigation, ideally as rarely as by the
 original model, which never saw the duplicates.
 
 | file | shows |
 |---|---|
 | `mitigation_share_memorized` | for every method, the share of the memorized samples (blue) and background samples (orange) above the threshold, one panel per metric |
 | `mitigation_score_vs_copies` | one panel per method and metric (GSSCD, OFS-k): the mean score against the copies with the method (blue), without mitigation (dark gray) and from the original model (light gray). The lower the blue line under the dark gray one, the more the method reduces the copying |
-| `mitigation_summary.csv` | per method, group and metric: the mean, the share above the threshold, the mean change against no mitigation and its Wilcoxon p-value (same caption and seed, so each video is compared with its own twin), `memorized_without_mitigation` (how many videos of the group are above the threshold without mitigation) and `still_memorized` (how many of those stay above it with the method) |
+| `mitigation_summary.csv` | per method, group and metric: the mean, the share above the threshold, the mean change against no mitigation and its Wilcoxon p-value (same caption and seed, so each video is compared with its own twin), `memorized_without_mitigation` (how many videos of the group are above the threshold without mitigation) and `still_memorized` (how many of those stay above it with the method). With several sources (second fine-tuning), also every role per source (`All memorized · UCF-101`, ...) |
 
 **Running one method again with other settings** (example: `soften` with `-T 1.2` instead of 2). The other methods and
 `normal/` stay as they are; only the method's own files are moved to an archive folder, so the old results are kept and
@@ -1419,8 +1433,9 @@ and memorization removed; middle row: ViCLIP and FVD of the memorized and of the
 kept. A good threshold copies little while its quality is still near no mitigation. The other figures show every
 threshold as one method ("SAIL, T = 3.7").
 
-Choosing `T` on these 400 captions and reporting it on the same 400 is choosing on the test set: check the chosen `T` on
-the second run's captions (`outputs/finetune_v2_eval`) before reporting it.
+Choosing `T` on these 400 captions and reporting it on the same 400 is choosing on the test set. The second run
+therefore chooses its thresholds by a rule fixed in advance, from the starting losses alone (step 9 of "The second
+fine-tuning, step by step").
 
 **Initial-noise adjustment with other targets** (`noise_t<target>`, `noise_above_t<target>`). The same for `noise` and
 `noise_above`: `noise_t0.5` is `noise` with `--target 0.5` (per-sample mode only: `--noise-mode sample`, the default;
@@ -1458,7 +1473,7 @@ folders: the starting loss does not depend on the threshold or the update rule),
 
 ```bash
 python loss_histogram.py --out outputs/finetune_eval        # first run: 200 + 200, -> outputs/finetune_eval/plots_loss/
-python loss_histogram.py --out outputs/finetune_v2_eval     # second run: 300 + 300, once its noise / SAIL videos exist
+python loss_histogram.py --out outputs/finetune_v2_512_eval # second run: 300 + 300, once its noise / SAIL logs exist
 ```
 
 Besides the figures it writes `loss_histogram_max.csv` (the starting loss and the metrics of every video) and
@@ -1495,16 +1510,18 @@ python quality_eval.py summary          # table and figures in outputs/finetune_
 `metrics` refuses to start while videos are missing. It writes, next to the videos' other results in `--out`,
 `quality.csv` (one row per video: `videoid, role, copies, caption, viclip`) and `i3d_features.npy` for no mitigation, and
 `quality_<method>.csv`, `i3d_features_<method>.npy` for the methods. `summary` reads them, and `metrics*.csv` of
-`memorization_eval.py` for the share of memorized samples still copied, and writes to `outputs/finetune_quality/`:
+`memorization_eval.py` for the share of memorized samples still copied, and writes to `outputs/finetune_quality/`
+(`--save-to`; by default `--out` with `_eval` replaced by `_quality`; `summary` takes the original model from
+`<out>_original`, or `--original`):
 
 | file | shows |
 |---|---|
-| `quality_summary.csv` | per row (real training clips, original model, no mitigation, each method) and group (all, memorized samples, background samples): `fvd`, `viclip_mean`, `viclip_std`, the change of ViCLIP against no mitigation with its Wilcoxon p-value (each video against its twin), and `memorized_copied_%` (GSSCD ≥ 0.4) |
+| `quality_summary.csv` | per row (real training clips, original model, no mitigation, each method) and group (all, memorized samples, background samples): `fvd`, `viclip_mean`, `viclip_std`, the change of ViCLIP against no mitigation with its Wilcoxon p-value (each video against its twin), and `memorized_copied_%` (GSSCD ≥ 0.4). With several sources (second fine-tuning), also `fvd_webvid` (see "Two FVDs" in the second fine-tuning) and the memorized and background samples of every source as groups of their own (`Memorized samples · UCF-101`, ...), with ViCLIP only: an FVD of 50 videos would be too noisy |
 | `quality_scores` | FVD (top) and ViCLIP similarity (bottom) of every row, memorized samples (blue) and background samples (orange) |
 | `quality_vs_memorization` | the trade-off, memorized samples only: how many are still copied (x) against their ViCLIP (left) and FVD (right). The best methods are on the left with the quality of no mitigation; the dashed line is the quality of the real training clips |
 
 **What the real clips are.** `reference` reads two sets of real clips, prepared as for the fine-tuning (16 frames, every 4th,
-center square, 256×256):
+center square, 256×256; generated videos are also scored at 256×256, those made at 512×512 resized):
 - **The FVD reference**: 2048 random background clips of the fine-tuning table (`--size`, `--seed`), but **not** the 400
   evaluated ones. Against the evaluated videos' own training clips, a copy would get a better FVD: a memorizing model
   would look the most realistic. Saved in `outputs/finetune_quality/fvd_reference.npz`.
@@ -1528,8 +1545,9 @@ center square, 256×256):
 **9. All the methods on memorization and quality together** (`method_comparison.py`). Steps 7 and 8 show one score at a
 time; this step puts every method on all of them at once. It reads only the files of steps 5–8 (no GPU, no videos), so
 run it after both `memorization_eval.py metrics` and `quality_eval.py metrics` have measured every method, and the
-original model (its `metrics.csv`, `quality.csv` and `i3d_features.npy` in `outputs/finetune_eval_original`; another
-folder with `--original`):
+original model (its `metrics.csv`, `quality.csv` and `i3d_features.npy` in `<out>_original`, here
+`outputs/finetune_eval_original`; another folder with `--original`). The real clips are read from `--quality` (default:
+`--out` with `_eval` replaced by `_quality`):
 
 ```bash
 python method_comparison.py                       # all the methods; about 1 minute
@@ -1560,17 +1578,19 @@ original model is the memorization reference only: its FVD is worse than no miti
 WebVid, so for quality the real training clips are the reference.
 
 **Two measures of memorization.** Every figure is drawn twice:
-- `*_threshold`: the percentage of the 200 memorized samples above the paper's threshold (GSSCD ≥ 0.4, OFS > 0.5; a
-  video with no filtered window counts as not above), e.g. no mitigation 61.5% for GSSCD;
-- `*_mean`: the mean score of the 200 memorized samples (the filtered OFS over the videos that have a window), e.g. no
-  mitigation 0.516 for GSSCD.
+- `*_threshold`: the percentage of the memorized samples (200 in the first run, 300 in the second) above the paper's
+  threshold (GSSCD ≥ 0.4, OFS > 0.5; a video with no filtered window counts as not above), e.g. no mitigation 61.5% for
+  GSSCD in the first run;
+- `*_mean`: the mean score of the memorized samples (the filtered OFS over the videos that have a window), e.g. no
+  mitigation 0.516 for GSSCD in the first run.
 
-The quality axes are the same in both. Every value is computed once on all the videos; there are no error bars.
+The quality axes are the same in both. Every value is computed once on all the videos; only the means have error bars
+(below).
 
 **Confidence intervals.** The `_mean` trade-off and content-vs-motion plots show the confidence interval of every mean
 over videos, 95% by default (`--confidence 0.9` or `--confidence 90` for 90%): the t-interval
-mean ± t((1 + level)/2, n−1)·sd/√n, with n = 200 memorized samples (for OFS-3 NMF, only the videos
-with a window left). Each interval is that of one mean on its own: since every row generated the same captions from the
+mean ± t((1 + level)/2, n−1)·sd/√n, with n the number of memorized samples, 200 in the first run and 300 in the
+second, as the note under the figures says (for OFS-3 NMF, only the videos with a window left). Each interval is that of one mean on its own: since every row generated the same captions from the
 same noise, two methods can differ significantly even when their intervals overlap (the paired Wilcoxon tests of
 `mitigation_summary.csv` compare each method with no mitigation directly).
 
@@ -1587,7 +1607,13 @@ others), and `_max`, every axis divided by its maximum over all the rows (the me
 model), so that small ranges such as ViCLIP's become visible. Every axis that is divided by its maximum says in its label what that maximum is and whose it
 is (e.g. `max 1205 (Original model)` for FVD).
 
-It writes, in `outputs/finetune_tradeoff/` (`--save-to`), as PNG and PDF:
+**WebVid-only FVD.** `--fvd webvid` computes every FVD (methods, references, real clips) from the group's WebVid
+videos only, against the WebVid videos of the reference only: `fvd_webvid` of `quality_summary.csv` (second run, see
+"Two FVDs" there). Every figure then says so at its top right, and the default folder is `_tradeoff_fvd_webvid`. For a
+WebVid-only run (the first one) both give the same numbers.
+
+It writes, in `outputs/finetune_tradeoff/` (`--save-to`; by default `--out` with `_eval` replaced by `_tradeoff`), as
+PNG and PDF:
 
 | file | shows |
 |---|---|
@@ -1597,7 +1623,7 @@ It writes, in `outputs/finetune_tradeoff/` (`--save-to`), as PNG and PDF:
 | `summary_<measure>` | one point per method: memorization removed (x) against quality kept (y); the goal is (1, 1) |
 | `content_vs_motion_<measure>` | GSSCD (x) against OFS-3 and OFS-3 NMF (y), with an arrow from no mitigation to every method: does it remove content copying, motion copying, or both? In `_mean`, both means of every point have their confidence interval as bars |
 | `scorecard_<measure>` | every method and axis as a cell: the scaled score (color, large number, darker = better) and the raw value (small number), with the two combined scores at the right |
-| `tradeoff_summary.csv` | per measure (`threshold`, `mean`), row (methods, `normal`, `original`, `training`) and axis: the `raw` value, its confidence interval `ci_low`, `ci_high` (at the level `ci_level`) when it is a mean over videos (the mean scores and ViCLIP; empty for the % above the threshold and FVD), and the `scaled` value |
+| `tradeoff_summary.csv` | per measure (`threshold`, `mean`), row (methods, `normal`, `original`, `training`) and axis: the `raw` value, its confidence interval `ci_low`, `ci_high` (at the level `ci_level`) when it is a mean over videos (the mean scores and ViCLIP; empty for the % above the threshold and FVD), the `scaled` value, and `fvd_videos` (`all` or `webvid`, from `--fvd`) |
 
 **Limits.** The ViCLIP axis is a ratio of raw cosine similarities, whose floor for unrelated videos is not 0, so it
 understates a loss: SAIL keeps "0.37" of the caption match, which is closer to none. Radar areas depend on the order of
@@ -1674,15 +1700,22 @@ tables and as the generated GIFs. `video_sources.py` finds the file of each.
 | `build --webvid-reference` | 2048 | WebVid videos of the FVD reference |
 | `build --seed` | 0 | which OpenVid-1k / UCF-101 video gets which number of copies |
 
-**6. Fine-tune**, 15 epochs (the defaults of `train` are now this run's: `--table data/finetune_v2/finetune.csv`,
-`--out outputs/finetune_v2`, `--epochs 15`). Try a few steps first, as in step 3:
+**6. Fine-tune** (the defaults of `train` are this run's table and folder: `--table data/finetune_v2/finetune.csv`,
+`--out outputs/finetune_v2`, `--epochs 15`). Two models were trained on this table:
+
+| folder | size | epochs | state |
+|---|---|---|---|
+| `outputs/finetune_v2` | 256×256 | started with `--epochs 10` | stopped during epoch 5 on 2026-12-11 (`epoch_1`–`epoch_4` kept); not evaluated |
+| `outputs/finetune_v2_512` | 512×512 | 10 | finished on 2026-12-14 (`final` = `epoch_10`): **the model evaluated in steps 7–11** |
+
+The 256×256 run, as it was started (try a few steps first, as in step 3):
 
 ```bash
 accelerate launch --multi_gpu --num_processes 4 --mixed_precision fp16 finetune.py train --max-steps 20 --out outputs/finetune_v2_test
 rm -r outputs/finetune_v2_test
 
 nohup accelerate launch --multi_gpu --num_processes 4 --mixed_precision fp16 \
-    finetune.py train --out outputs/finetune_v2 --epochs 15 --seed 0 \
+    finetune.py train --out outputs/finetune_v2 --epochs 10 --seed 0 \
     > outputs/finetune_v2.log 2>&1 &
 ```
 
@@ -1715,96 +1748,168 @@ Then train (training refuses to start if a latent file is missing):
 
 ```bash
 nohup accelerate launch --multi_gpu --num_processes 4 --num_machines 1 --dynamo_backend no --mixed_precision fp16 \
-    finetune.py train --out outputs/finetune_v2_512 --size 512 --batch-size 1 --grad-accum 2 --latents --epochs 15 --seed 0 \
+    finetune.py train --out outputs/finetune_v2_512 --size 512 --batch-size 1 --grad-accum 2 --latents --epochs 10 --seed 0 \
     > outputs/finetune_v2_512.log 2>&1 &
 ```
 
 Measured (2026-12-11, 4× A5000): 23.5 GB peak memory per GPU (of 24), the same when saving and resuming a checkpoint.
 That leaves under 0.5 GB, so `finetune.py` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (without it a 1 GB
-request failed once at batch 3, and PyTorch only got through by emptying its cache). About 2.8 s per batch, 8137 batches per epoch: about **6 h 20 min per epoch and 4 days for 15 epochs**. Checkpoints are
-as large as at 256 (7.4 GB each). The progress bar counts batches, not weight updates. Evaluate this model at 512×512
-(`--height 512 --width 512` in steps 7–9).
+request failed once at batch 3, and PyTorch only got through by emptying its cache). About 2.8 s per batch, 8137 batches
+per epoch. The run (`--epochs 10`) started on 2026-12-11 at 19:17 and saved `final` on 2026-12-14 at 11:42: **about
+6 h 25 min per epoch, 64 h in all**. Checkpoints are as large as at 256 (7.4 GB each; 79 GB for the folder). The progress
+bar counts batches, not weight updates. Evaluate this model at 512×512 (`--height 512 --width 512` in steps 7–11).
 
 `finetune.py latents` options: `--size` (256; use the size of `train`), `--table` (`data/finetune_v2/finetune.csv`),
 `--shard k/n`, `--workers` (8, decoding processes).
 
-**7. Memorization** (as steps 5–6). The sheet has the 300 memorized videos and as many background videos of each source
-(200 WebVid, 50 OpenVid-1k, 50 UCF-101). The 200 WebVid background captions are those of the first run's sheet
-(`--reuse`), so the WebVid part of both sheets is the same 400 captions:
+**7. The sheet, and the videos without mitigation** (as step 5). All commands of steps 7–11 use these names:
 
 ```bash
-python memorization_eval.py --out outputs/finetune_v2_eval prompts --table outputs/finetune_v2/finetune.csv \
-    --reuse outputs/finetune_eval/prompts.csv
+M=outputs/finetune_v2_512/final     # the model
+E=outputs/finetune_v2_512_eval      # the videos of the fine-tuned model and their measurements
+O=${E}_original                     # the original model's videos of the same captions
+B=2                                 # videos per UNet pass: the same in every command (see "Batch size" below)
+```
 
+The summaries go to `outputs/finetune_v2_512_compare`, `_mitigation`, `_quality` and `_tradeoff`, the defaults that follow
+`--out` (see "Output folders follow `--out`" before step 1 of the first run), so they need no `--save-to`.
+
+The sheet has the 300 memorized videos and as many background videos of each source (200 WebVid, 50 OpenVid-1k,
+50 UCF-101). The 200 WebVid background captions are those of the first run's sheet (`--reuse`), so the WebVid part of
+both sheets is the same 400 captions. It prints the numbers per source: 200 + 200 WebVid (all 200 background ones
+reused), 50 + 50 OpenVid-1k, 50 + 50 UCF-101.
+
+```bash
+python memorization_eval.py --out $E prompts --table outputs/finetune_v2_512/finetune.csv \
+    --reuse outputs/finetune_eval/prompts.csv
+```
+
+**Batch size.** `--batch-size` (videos generated together) changes the float16 results slightly, so use one value for
+every experiment of this folder, and the same `--shard`s. The first run used 5 at 256×256; at 512×512 every video needs
+four times the activations, and GUARD (3 streams) needs the most. Try it first on 4 captions, in a folder of its own,
+watching `nvidia-smi`. `noise_t0.1` and `sail_t1` have thresholds no video reaches, so they run their most steps
+(noise: 100, SAIL: 3 × 10) and their time per video in the log is the longest the real runs can take:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python main.py --model $M batch --csv $E/prompts.csv --out outputs/test_512 \
+    --experiments normal,guard,noise_t0.1,sail_t1 --height 512 --width 512 --batch-size 2 --end 4
+rm -r outputs/test_512
+```
+
+Then generate the 600 videos without mitigation and measure them:
+
+```bash
 for k in 0 1 2 3; do
-  CUDA_VISIBLE_DEVICES=$k nohup python main.py --model outputs/finetune_v2/final batch \
-      --csv outputs/finetune_v2_eval/prompts.csv --out outputs/finetune_v2_eval --experiments normal \
-      --height 256 --width 256 --shard $k/4 > outputs/finetune_v2_eval_$k.log 2>&1 &
+  CUDA_VISIBLE_DEVICES=$k nohup python main.py --model $M batch --csv $E/prompts.csv --out $E --experiments normal \
+      --height 512 --width 512 --batch-size $B --shard $k/4 > ${E}_normal_$k.log 2>&1 &
 done
 
-python memorization_eval.py --out outputs/finetune_v2_eval metrics
-python memorization_eval.py --out outputs/finetune_v2_eval plot --title "Fine-tuned model (second run)"
+python memorization_eval.py --out $E metrics          # once all 600 videos exist
+python memorization_eval.py --out $E plot --title "Fine-tuned model, 512x512"
 ```
 
 `metrics` also writes `summary_source.csv`: the summary per role and source (does UCF-101 get memorized as WebVid does?).
 
-**The original model needs only the 200 new captions.** It never saw the fine-tuning, and every video is made from the
-same seed, so its videos of the 400 WebVid captions are those of the first run. Copy them and generate the rest (here at
-512×512, the original model's own size, as `outputs/finetune_eval_original512`):
+**8. The original model, and the comparison** (as step 6). It never saw the fine-tuning, and every video is made from
+the same seed, so its videos of the 400 WebVid captions are those of the first run's `outputs/finetune_eval_original512`
+(made at 512×512, the original model's own size). Copy them; `batch` skips videos that exist and makes the other 200:
 
 ```bash
-mkdir -p outputs/finetune_v2_eval_original512/normal
-cp outputs/finetune_v2_eval/prompts.csv outputs/finetune_eval_original512/settings.json outputs/finetune_v2_eval_original512/
-cp outputs/finetune_eval_original512/normal/*.gif outputs/finetune_v2_eval_original512/normal/
+mkdir -p $O/normal
+cp $E/prompts.csv $O/
+cp outputs/finetune_eval_original512/normal/*.gif $O/normal/
 
-for k in 0 1 2 3; do   # no --model: the original model; 512x512 as the copied videos
-  CUDA_VISIBLE_DEVICES=$k nohup python main.py batch \
-      --csv outputs/finetune_v2_eval_original512/prompts.csv --out outputs/finetune_v2_eval_original512 --experiments normal \
-      --height 512 --width 512 --shard $k/4 > outputs/finetune_v2_eval_original512_$k.log 2>&1 &
+for k in 0 1 2 3; do   # no --model: the original model
+  CUDA_VISIBLE_DEVICES=$k nohup python main.py batch --csv $O/prompts.csv --out $O --experiments normal \
+      --height 512 --width 512 --batch-size $B --shard $k/4 > ${O}_$k.log 2>&1 &
 done
 
-python memorization_eval.py --out outputs/finetune_v2_eval_original512 metrics
-python memorization_eval.py compare --finetuned outputs/finetune_v2_eval --original outputs/finetune_v2_eval_original512 \
-    --save-to outputs/finetune_v2_compare
+python memorization_eval.py --out $O metrics
+python memorization_eval.py --out $O plot --title "Original model (not fine-tuned)"
+python memorization_eval.py --out $E compare           # -> outputs/finetune_v2_512_compare
 ```
 
-**8. Mitigation methods** (as step 7), in the same folder:
+The copied videos may have been made with another batch size than `$B` (it is not stored in `settings.json`): they can
+differ from freshly made ones by float16 rounding only. `compare_bins_*` are the scores per bin of copies (10 bins of 5 levels, 30 videos each), and
+`compare_summary.csv` has every role per source as well.
+
+**9. The thresholds of noise and SAIL at 512×512.** Both methods change the starting noise until every frame's loss is
+at or below a threshold, and both losses are L2 norms over the latent of one frame: 4×64×64 = 16384 values at 512×512,
+four times the 4096 at 256×256. They are therefore larger at 512, and the first run's thresholds (noise 0.2, SAIL 3.4)
+do not carry over (SAIL's default, α·√16384 + 0.65 = 7.05, follows the size; the first run's 3.4 would be 6.6). Those
+thresholds were also low: they changed 77% (noise) and 81% (SAIL) of the background videos.
+
+Choose them from the starting losses. A run with a threshold that no video's loss exceeds, `noise_t100` and
+`sail_t100`, changes no noise (its videos are those of `normal`) but logs every video's starting loss, for about the
+cost of `normal`:
 
 ```bash
 for k in 0 1 2 3; do
-  CUDA_VISIBLE_DEVICES=$k nohup python main.py --model outputs/finetune_v2/final batch \
-      --csv outputs/finetune_v2_eval/prompts.csv --out outputs/finetune_v2_eval --experiments guard,soften,clip,noise,sail \
-      --height 256 --width 256 --batch-size 5 --shard $k/4 > outputs/finetune_v2_mitigation_$k.log 2>&1 &
+  CUDA_VISIBLE_DEVICES=$k nohup python main.py --model $M batch --csv $E/prompts.csv --out $E --experiments noise_t100,sail_t100 \
+      --height 512 --width 512 --batch-size $B --shard $k/4 > ${E}_calibration_$k.log 2>&1 &
 done
 
-python memorization_eval.py --out outputs/finetune_v2_eval metrics --experiments guard,soften,clip,noise,sail
-python memorization_eval.py --out outputs/finetune_v2_eval mitigation --original outputs/finetune_v2_eval_original512 \
-    --save-to outputs/finetune_v2_mitigation
+python loss_histogram.py --out $E      # -> $E/plots_loss: histograms of the highest frame's starting loss, and GSSCD / OFS against it
+python -c "import pandas as pd; d = pd.read_csv('$E/plots_loss/loss_histogram_max.csv'); \
+print(d.groupby('role')[['noise', 'sail']].quantile([.5, .8, .9, .95, 1]).unstack(0).round(3))"
 ```
 
-**9. Quality** (as step 8), with the new FVD reference: the 2248 real videos of `fvd_reference.csv`, none of them
-trained on (`--reference-table`):
+These are also the test captions, so **fix the rule before looking at the results** and use only the background
+videos' losses. Suggested: the main threshold of each method is the 90th percentile of the background videos' starting
+loss (the method changes at most 10% of them), and the sweep adds about three more values (e.g. the 80th and 95th
+percentiles and the maximum). `noise_t100` and `sail_t100` are copies of `normal`: leave them out of every list below.
+
+**10. The mitigation methods** (as step 7), in the same folder. The threshold methods run as variants named after their
+threshold (`noise_t0.45` is `noise` with `--target 0.45`, `sail_t6.9` is `sail` with `--sail-thres 6.9`; the numbers
+here are examples: use those of step 9), so no `--target` or `--sail-thres` is needed. `X` holds the main comparison,
+`T` the threshold sweeps:
 
 ```bash
-python quality_eval.py --out outputs/finetune_v2_eval --save-to outputs/finetune_v2_quality reference \
-    --reference-table data/finetune_v2/fvd_reference.csv
-python quality_eval.py --out outputs/finetune_v2_eval --save-to outputs/finetune_v2_quality metrics \
-    --experiments normal,guard,soften,clip,noise,sail
-python quality_eval.py --out outputs/finetune_v2_eval_original512 metrics --experiments normal
-python quality_eval.py --out outputs/finetune_v2_eval --save-to outputs/finetune_v2_quality summary \
-    --original outputs/finetune_v2_eval_original512
+X=guard,guard_framemax,guard_framepeak,soften,clip,noise_t0.45,noise_above_t0.45,sail_t6.9,sail_above_t6.9
+T=noise_t0.35,noise_t0.6,noise_above_t0.35,noise_above_t0.6,sail_t6.7,sail_t7.2,sail_above_t6.7,sail_above_t7.2
 
-python method_comparison.py --out outputs/finetune_v2_eval --original outputs/finetune_v2_eval_original512 \
-    --quality outputs/finetune_v2_quality --save-to outputs/finetune_v2_tradeoff
+for k in 0 1 2 3; do
+  CUDA_VISIBLE_DEVICES=$k nohup python main.py --model $M batch --csv $E/prompts.csv --out $E --experiments $X \
+      --height 512 --width 512 --batch-size $B --shard $k/4 > ${E}_methods_$k.log 2>&1 &
+done
+# then the same with --experiments $T and the logs ${E}_thresholds_$k.log
+
+python memorization_eval.py --out $E metrics --experiments $X       # once all their videos exist; then the same with $T
+for m in ${X//,/ }; do python memorization_eval.py --out $E plot --experiment $m; done
+python memorization_eval.py --out $E mitigation --experiments normal,$X       # -> outputs/finetune_v2_512_mitigation
+python memorization_eval.py --out $E mitigation --experiments normal,$T --save-to outputs/finetune_v2_512_mitigation_thresholds
+python loss_histogram.py --out $E      # again: now also the thresholds of these runs in loss_thresholds_max.csv
 ```
+
+Noise and SAIL backpropagate through the UNet at 512×512 at every optimizer step, so they take far longer than the
+other methods: use the time per video of the batch-size test to plan how many sweep values to run.
+`mitigation_summary.csv` has every role per source as well.
+
+**11. Quality and the comparison of all the methods** (as steps 8–9), with the FVD reference of the second run: the 2248
+real videos of `fvd_reference.csv`, none of them trained on. `reference` refuses a sheet with OpenVid-1k or UCF-101
+videos without `--reference-table`, since its other reference (background clips of `--table`) was trained on.
+
+```bash
+python quality_eval.py --out $E reference --reference-table data/finetune_v2/fvd_reference.csv
+python quality_eval.py --out $E metrics --experiments normal,$X     # then --experiments $T
+python quality_eval.py --out $O metrics --experiments normal
+python quality_eval.py --out $E summary --experiments normal,$X     # -> outputs/finetune_v2_512_quality
+
+python method_comparison.py --out $E --methods $X                   # -> outputs/finetune_v2_512_tradeoff
+python method_comparison.py --out $E --methods $X --fvd webvid      # -> outputs/finetune_v2_512_tradeoff_fvd_webvid
+python method_comparison.py --out $E --methods $T --save-to outputs/finetune_v2_512_tradeoff_thresholds
+```
+
+The third `method_comparison.py` draws `thresholds_noise_*` and `thresholds_sail_*`: every score against the threshold.
 
 **Two FVDs.** `quality_summary.csv` has, besides `fvd` (every video of the group against all 2248 reference videos),
 **`fvd_webvid`**: only the group's WebVid videos against only the 2048 WebVid reference videos (`webvid_videos` says how
 many). The reference is 91% WebVid, while the evaluated videos are two thirds WebVid and one sixth each OpenVid-1k and
 UCF-101, so `fvd` partly measures how WebVid-like the videos are; every row is measured against the same reference, so
 rows can still be compared with each other. `fvd_webvid` compares like with like and has the largest reference. FVD
-per source for OpenVid-1k or UCF-101 alone (100 videos against 100) would be too noisy, so it is not computed.
-`method_comparison.py` uses `fvd`.
+per source for OpenVid-1k or UCF-101 alone (100 videos against 100) would be too noisy, so it is not computed; the
+per-source rows of `quality_summary.csv` have ViCLIP only. `method_comparison.py` uses `fvd`, or `fvd_webvid` with
+`--fvd webvid`.
 
 #### Reproducibility
 

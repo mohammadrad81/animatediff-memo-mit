@@ -31,9 +31,10 @@ import numpy as np
 import pandas as pd
 
 from memorization_eval import (EXPERIMENTS, GRID, INK, MEMORIZED_COLOR, MUTED, NO_MITIGATION_COLOR, ORIGINAL_COLOR,
-                               ORIGINAL_DEFAULT, experiment_label, is_experiment, pyplot, read_metrics, result_file,
-                               save_figures, threshold_variant)
+                               evaluation_folder, experiment_label, is_experiment, original_folder, pyplot, read_metrics,
+                               result_file, save_figures, threshold_variant)
 from quality_eval import frechet_distance
+from video_sources import source_of
 
 METHOD_COLOR = MEMORIZED_COLOR  # a method, as in mitigation_score_vs_copies
 # Methods drawn together on one spider plot (any number). Each family of methods (a method and its variants, e.g. noise
@@ -93,7 +94,8 @@ def selected_methods(args):
 
 def load_rows(args):
     """{name: (metrics in the order of normal's videos, ViCLIP per video, I3D features per video)} for the experiments
-    and the original model; the real training clips (ViCLIP, I3D); the FVD reference; the roles of the videos."""
+    and the original model; the real training clips (ViCLIP, I3D); the FVD reference; the roles of the videos; which
+    videos enter FVD (all, or with --fvd webvid only the WebVid videos, against only the WebVid reference videos)."""
     names = ["normal"] + selected_methods(args)  # no mitigation is always there: the reference of every comparison
     order = read_metrics(args.out)["videoid"].tolist()
     sources = [(e, args.out, e) for e in names] + [("original", args.original, "normal")]
@@ -116,25 +118,35 @@ def load_rows(args):
     training = pd.read_csv(os.path.join(args.quality, "quality_training.csv"), keep_default_na=False)
     position = aligned(training, order, "quality_training.csv")
     training = (training["viclip"].to_numpy()[position], np.load(os.path.join(args.quality, "i3d_training.npy"))[position])
-    reference = np.load(os.path.join(args.quality, "fvd_reference.npz"))["features"]
-    return rows, training, reference, rows["normal"][0]["role"].to_numpy()
+    saved = np.load(os.path.join(args.quality, "fvd_reference.npz"))
+    reference = saved["features"]
+    fvd_videos = np.ones(len(order), dtype=bool)
+    if args.fvd == "webvid":
+        # (a reference saved before there were three sources is WebVid only)
+        sources = saved["source"].astype(str) if "source" in saved else np.full(len(reference), "webvid")
+        reference = reference[sources == "webvid"]
+        fvd_videos = np.array([source_of(v) == "webvid" for v in order])
+        print(f"FVD of the WebVid videos only ({fvd_videos.sum()} of {len(order)}) against the {len(reference)} WebVid "
+              "reference videos")
+    return rows, training, reference, rows["normal"][0]["role"].to_numpy(), fvd_videos
 
 
 def raw_columns(metrics):
     return [f"{column}_{measure}" for column, _, _ in metrics for measure in MEASURES] + [c for c, _ in QUALITY]
 
 
-def raw_scores(row, metrics, roles, reference):
+def raw_scores(row, metrics, roles, reference, fvd_videos):
     """The raw values of one row (raw_columns): for each memorization metric, the % of memorized samples above the
-    threshold and their mean score; then ViCLIP and FVD of the memorized and of the background samples."""
+    threshold and their mean score; then ViCLIP and FVD of the memorized and of the background samples (FVD only over
+    the fvd_videos)."""
     table, viclip, features = row
     memorized, background = roles == "memorized", roles == "background"
     out = []
     for column, _, threshold in metrics:
         values = table[column].to_numpy(dtype=float)[memorized]
         out += [100 * above(column, values, threshold).mean(), np.nanmean(values)]
-    return out + [viclip[memorized].mean(), frechet_distance(features[memorized], reference),
-                  viclip[background].mean(), frechet_distance(features[background], reference)]
+    return out + [viclip[memorized].mean(), frechet_distance(features[memorized & fvd_videos], reference),
+                  viclip[background].mean(), frechet_distance(features[background & fvd_videos], reference)]
 
 
 def confidence_level(text):
@@ -188,7 +200,7 @@ def normalized(raw, names, columns, metrics, measure):
     return np.concatenate([out, out[:, :n].mean(-1, keepdims=True), out[:, n:].mean(-1, keepdims=True)], axis=-1)
 
 
-def summary_table(raw, intervals, confidence, scaled, names, columns, metrics, training, reference, roles):
+def summary_table(raw, intervals, confidence, scaled, names, columns, metrics, training, reference, roles, fvd_videos):
     """One row per measure, row (method, references, real clips) and axis: the raw value, the confidence interval of the
     raw value if it is a mean over videos (ci_low, ci_high, at the level ci_level), and the scaled value."""
     axes = [c for c, _, _ in metrics] + [c for c, _ in QUALITY] + [c for c, _ in COMBINED]
@@ -208,7 +220,7 @@ def summary_table(raw, intervals, confidence, scaled, names, columns, metrics, t
         for group in ("memorized", "background"):
             members = roles == group
             for axis, value in [(f"viclip_{group}", viclip[members].mean()),
-                                (f"fvd_{group}", frechet_distance(features[members], reference))]:
+                                (f"fvd_{group}", frechet_distance(features[members & fvd_videos], reference))]:
                 rows.append({"measure": measure, "name": "training", "axis": axis, "raw": value})
     return pd.DataFrame(rows)
 
@@ -426,8 +438,9 @@ def plot_radar_overlay(values, names, labels, methods, measure, scaling, plt):
     return fig
 
 
-def interval_note(confidence):
-    return (f"Bars: {confidence:.0%} confidence interval of each mean (t-interval over the videos: 200 memorized "
+def interval_note(confidence, memorized):
+    """The caption of the interval bars; memorized: the number of memorized samples (the n of the intervals)."""
+    return (f"Bars: {confidence:.0%} confidence interval of each mean (t-interval over the videos: {memorized} memorized "
             "samples, for OFS NMF only those with a window left).")
 
 
@@ -445,7 +458,7 @@ def interval_bars(ax, x, y, x_ci, y_ci, color):
     return along + ([(x, y_ci[0] + s * (y_ci[1] - y_ci[0])) for s in t] if yerr else [])
 
 
-def plot_tradeoff_grid(raw, intervals, confidence, names, columns, metrics, training, measure, plt, hide_original=False):
+def plot_tradeoff_grid(raw, intervals, note_ci, names, columns, metrics, training, measure, plt, hide_original=False):
     """Memorization (x, one column per metric) against quality (y: ViCLIP and FVD) of the memorized samples, one point
     per row (methods, no mitigation, original model). With the mean scores, every mean has its confidence interval
     (FVD is not a mean: no interval). hide_original: no point for the original model (far from the others, it
@@ -494,7 +507,7 @@ def plot_tradeoff_grid(raw, intervals, confidence, names, columns, metrics, trai
     fig.legend(handles=handles, frameon=False, ncol=len(handles), loc="lower center", fontsize=10.5)
     note = "Better = left (less copying) and up (better quality)."
     if measure == "mean":
-        note += " " + interval_note(confidence).replace(").", "; FVD is not a mean: none).")
+        note += " " + note_ci.replace(").", "; FVD is not a mean: none).")
     fig.text(0.5, 0.035, note, ha="center", fontsize=10, color=MUTED)
     fig.tight_layout(rect=(0, 0.07, 1, 1))
     for c, (column, _, _) in enumerate(metrics):  # after the layout: the labels are placed in screen space
@@ -513,7 +526,7 @@ THRESHOLD_FAMILIES = {
 }
 
 
-def plot_thresholds(raw, intervals, confidence, scaled, names, columns, metrics, measure, family, plt):
+def plot_thresholds(raw, intervals, note_ci, scaled, names, columns, metrics, measure, family, plt):
     """The threshold variants of one family (sail_t3.5, sail_above_t3.5, ... or noise_t0.5, noise_above_t0.5, ...):
     every score against the threshold, one line per method (SAIL, SAIL (above)), with no mitigation and the original
     model as horizontal lines. Top row: copying of the memorized samples and their combined score; middle row: quality
@@ -565,7 +578,7 @@ def plot_thresholds(raw, intervals, confidence, scaled, names, columns, metrics,
                   Line2D([], [], color=ORIGINAL_COLOR, linestyle="--", linewidth=1.6, label="Original model")])
     axes[-1].legend(handles=handles, frameon=False, loc="center left", fontsize=12)
     if measure == "mean":
-        axes[-1].text(0, 0.12, textwrap.fill(interval_note(confidence).replace("Bars", "Bands"), 55),
+        axes[-1].text(0, 0.12, textwrap.fill(note_ci.replace("Bars", "Bands"), 55),
                       transform=axes[-1].transAxes, fontsize=9.5, color=MUTED, va="top")
     fig.suptitle(f"{heading} · memorization measured as the {MEASURES[measure]}", x=0.01, ha="left", fontsize=14)
     fig.tight_layout()
@@ -593,7 +606,7 @@ def plot_summary(scaled, names, measure, plt):
     return fig
 
 
-def plot_content_vs_motion(raw, intervals, confidence, names, columns, metrics, measure, plt):
+def plot_content_vs_motion(raw, intervals, note_ci, names, columns, metrics, measure, plt):
     """Content memorization (GSSCD, x) against motion memorization (OFS, y), with an arrow from no mitigation to every
     method: which one each method lowers. With the mean scores, both means of every point have their confidence
     interval."""
@@ -624,7 +637,7 @@ def plot_content_vs_motion(raw, intervals, confidence, names, columns, metrics, 
         ax.set_title(f"GSSCD against {title.replace('(motion)', '').strip()}", loc="left")
     note = "Arrows start at no mitigation; lower and further left = less copying."
     if measure == "mean":
-        note += " Dotted lines: the paper's thresholds.\n" + interval_note(confidence)
+        note += " Dotted lines: the paper's thresholds.\n" + note_ci
     fig.text(0.01, 0.005, note, fontsize=9.5, color=MUTED)
     fig.tight_layout(rect=(0, 0.05 if measure == "mean" else 0.03, 1, 1))
     per_panel = len(names)  # interval_bars was called once per point and panel, panel after panel
@@ -692,7 +705,7 @@ def plot_scorecard(raw, scaled, names, columns, metrics, labels, measure, plt):
 
 def run(args):
     plt = pyplot()
-    rows, training, reference, roles = load_rows(args)
+    rows, training, reference, roles, fvd_videos = load_rows(args)
     names = list(rows)
     metrics = memorization_metrics(rows["normal"][0], args)
     columns = raw_columns(metrics)
@@ -707,13 +720,16 @@ def run(args):
         if unknown:
             raise SystemExit(f"--overlay: {', '.join(unknown)} not among the methods of --methods ({','.join(methods)})")
 
-    raw = np.array([raw_scores(row, metrics, roles, reference) for row in rows.values()])  # [rows, raw columns]
+    raw = np.array([raw_scores(row, metrics, roles, reference, fvd_videos) for row in rows.values()])  # [rows, raw columns]
     intervals = np.array([mean_intervals(row, metrics, roles, columns, args.confidence)
                           for row in rows.values()])  # [rows, columns, 2]
     scaled = {measure: normalized(raw, names, columns, metrics, measure) for measure in MEASURES}
+    note_ci = interval_note(args.confidence, int((roles == "memorized").sum()))  # caption of the interval bars
 
     os.makedirs(args.save_to, exist_ok=True)
-    summary = summary_table(raw, intervals, args.confidence, scaled, names, columns, metrics, training, reference, roles)
+    summary = summary_table(raw, intervals, args.confidence, scaled, names, columns, metrics, training, reference, roles,
+                            fvd_videos)
+    summary["fvd_videos"] = args.fvd  # which videos the FVD values are of: all, or the WebVid ones only
     summary.to_csv(os.path.join(args.save_to, "tradeoff_summary.csv"), index=False, float_format="%.4g")
     table = summary[summary["name"] != "training"].pivot_table(index=["measure", "name"], columns="axis", values="scaled", sort=False)
     with pd.option_context("display.width", 250, "display.max_columns", None, "display.max_rows", None):
@@ -732,17 +748,21 @@ def run(args):
             if overlay:
                 figures[f"radar_overlay_{measure}_{scaling}"] = plot_radar_overlay(values, names, radar, overlay, measure,
                                                                                    scaling, plt)
-        figures[f"tradeoff_{measure}"] = plot_tradeoff_grid(raw, intervals, args.confidence, names, columns, metrics,
+        figures[f"tradeoff_{measure}"] = plot_tradeoff_grid(raw, intervals, note_ci, names, columns, metrics,
                                                             training_raw, measure, plt, args.hide_original)
         figures[f"summary_{measure}"] = plot_summary(s, names, measure, plt)
         for family in THRESHOLD_FAMILIES:
-            thresholds = plot_thresholds(raw, intervals, args.confidence, scaled, names, columns, metrics, measure,
+            thresholds = plot_thresholds(raw, intervals, note_ci, scaled, names, columns, metrics, measure,
                                          family, plt)
             if thresholds is not None:
                 figures[f"thresholds_{family}_{measure}"] = thresholds
-        figures[f"content_vs_motion_{measure}"] = plot_content_vs_motion(raw, intervals, args.confidence, names, columns,
+        figures[f"content_vs_motion_{measure}"] = plot_content_vs_motion(raw, intervals, note_ci, names, columns,
                                                                          metrics, measure, plt)
         figures[f"scorecard_{measure}"] = plot_scorecard(raw, s, names, columns, metrics, labels, measure, plt)
+    if args.fvd == "webvid":  # every figure says which FVD it shows
+        for fig in figures.values():
+            fig.text(0.995, 0.999, "FVD: WebVid videos only, against the WebVid reference videos", ha="right",
+                     va="top", fontsize=9, color=MUTED)  # top right: the titles are on the left
     save_figures(figures, args.save_to, None, plt)
     print(f"-> {args.save_to}: tradeoff_summary.csv")
 
@@ -750,9 +770,16 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description="Compare the mitigation methods on memorization and quality together")
     parser.add_argument("--out", default="outputs/finetune_eval", help="folder of the experiments' results")
-    parser.add_argument("--original", default=ORIGINAL_DEFAULT, help="folder of the original model's results (the reference)")
-    parser.add_argument("--quality", default="outputs/finetune_quality", help="folder of `quality_eval.py reference`")
-    parser.add_argument("--save-to", default="outputs/finetune_tradeoff", help="folder of the figures and the table")
+    parser.add_argument("--original", default=None,
+                        help="folder of the original model's results, the reference (default: <out>_original)")
+    parser.add_argument("--quality", default=None,
+                        help="folder of `quality_eval.py reference` (default: --out with _eval -> _quality)")
+    parser.add_argument("--save-to", default=None,
+                        help="folder of the figures and the table (default: --out with _eval -> _tradeoff, and "
+                             "_tradeoff_fvd_webvid with --fvd webvid)")
+    parser.add_argument("--fvd", choices=["all", "webvid"], default="all",
+                        help="all: FVD of all the videos of a group against the whole reference; webvid: of its WebVid "
+                             "videos only, against the WebVid reference videos (quality_summary.csv's fvd_webvid)")
     parser.add_argument("--methods", default=None,
                         help="the mitigation methods to compare, e.g. guard,noise,sail (default: all); no mitigation and "
                              "the original model are always drawn as references")
@@ -767,7 +794,11 @@ def main():
     parser.add_argument("--hide-original", action="store_true",
                         help="leave the original model's point out of the trade-off plots (tradeoff_*), so that the axes "
                              "zoom in on the methods; it stays the reference of the memorization-removed scores")
-    run(parser.parse_args())
+    args = parser.parse_args()
+    args.original = args.original if args.original is not None else original_folder(args.out)  # the defaults follow --out
+    args.quality = args.quality or evaluation_folder(args.out, "quality")
+    args.save_to = args.save_to or evaluation_folder(args.out, "tradeoff" if args.fvd == "all" else "tradeoff_fvd_webvid")
+    run(args)
 
 
 if __name__ == "__main__":

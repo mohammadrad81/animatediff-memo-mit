@@ -30,14 +30,30 @@ from tqdm import tqdm
 
 from finetune import read_clip
 from sscd import load_sscd
-from video_sources import SOURCES, add_source_args, clip_file, source_of
+from video_sources import SOURCE_NAMES, SOURCES, add_source_args, clip_file, source_of
 from webvid import embed, gif_frames, square
 
 SSCD_SIZE = 288  # SSCD's evaluation size, as in `webvid.py gsscd`
-FLOW_SIZE = 256  # the size of the fine-tuning; RAFT needs a multiple of 8
-# The original model's videos of the same captions (README section 10, step 6), the reference of the comparisons.
-# The 512x512 run (the original model's own size) is in outputs/finetune_eval_original512: give it with --original.
-ORIGINAL_DEFAULT = "outputs/finetune_eval_original"
+# Optical flow is measured at 256x256 for every model, also on videos generated at 512x512 (they are resized): the
+# natural motion filter's --min-magnitude is in pixels at this size, and the scores stay comparable across runs.
+# RAFT needs a multiple of 8.
+FLOW_SIZE = 256
+
+
+def evaluation_folder(out, step):
+    """The folder of another step of the same evaluation, next to --out: the "_eval" at the end of --out is replaced by
+    "_<step>", so outputs/finetune_eval -> outputs/finetune_mitigation (the first run's folders) and
+    outputs/finetune_v2_512_eval -> outputs/finetune_v2_512_mitigation. A folder not ending in _eval gets _<step> added.
+    The defaults of --save-to follow --out this way, so that results of one run never land in another run's folder."""
+    out = os.path.normpath(out)
+    return f"{out[:-len('_eval')] if out.endswith('_eval') else out}_{step}"
+
+
+def original_folder(out):
+    """The original model's videos of the same captions (README section 10, step 6), the reference of the comparisons:
+    <out>_original (first run: outputs/finetune_eval_original; its 512x512 run is outputs/finetune_eval_original512,
+    give that one with --original)."""
+    return os.path.normpath(out) + "_original"
 
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -458,7 +474,8 @@ def paired_metrics(args):
     if set(original["videoid"]) != set(finetuned["videoid"]):
         raise SystemExit("the two folders have different videos: generate both from the same prompts.csv")
     scores = [c for c in finetuned.columns if c == "gsscd" or re.fullmatch(r"ofs_\d+(_nmf)?", c)]
-    return finetuned[["videoid", "role", "copies", "caption"]].merge(
+    info = [c for c in ["videoid", "source", "role", "copies", "caption"] if c in finetuned.columns]
+    return finetuned[info].merge(
         original[["videoid"] + scores].merge(finetuned[["videoid"] + scores], on="videoid", suffixes=("_original", "_finetuned")),
         on="videoid")
 
@@ -468,6 +485,20 @@ def groups_of(df, groups):
     levels = np.array_split(np.sort(df.loc[df["role"] == "memorized", "copies"].unique()), groups)
     return ([("Background\n(1 copy)", df["role"] == "background"), ("All\nmemorized", df["role"] == "memorized")] +
             [(f"{l[0]}–{l[-1]}", (df["role"] == "memorized") & df["copies"].isin(l)) for l in levels])
+
+
+def source_groups(df):
+    """(name, rows) of every role and source, when the videos come from more than one source (second fine-tuning):
+    does each dataset get memorized, and mitigated, as WebVid does? [] for a single source."""
+    if "source" not in df or df["source"].nunique() < 2:
+        return []
+    groups = []
+    for role, name in [("background", "Background"), ("memorized", "All memorized")]:
+        for source in SOURCES:
+            rows = (df["role"] == role) & (df["source"] == source)
+            if rows.any():
+                groups.append((f"{name} · {SOURCE_NAMES[source]}", rows))
+    return groups
 
 
 def plot_compare_share(df, panels, groups, plt):
@@ -657,10 +688,10 @@ def compare_bins(df, panels, bins):
 
 def compare_summary(df, panels, groups):
     """Per group and metric: both models' mean and share of memorized videos, the mean change, and whether the change
-    is larger than chance (Wilcoxon signed-rank test on the twins)."""
+    is larger than chance (Wilcoxon signed-rank test on the twins). With several sources, also every role per source."""
     from scipy.stats import wilcoxon
     rows = []
-    for name, members in groups_of(df, groups):
+    for name, members in groups_of(df, groups) + source_groups(df):
         for column, title, _, above in panels:
             pair = df.loc[members, [f"{column}_original", f"{column}_finetuned"]].dropna()
             o, f = pair[f"{column}_original"], pair[f"{column}_finetuned"]
@@ -727,11 +758,11 @@ def label_of(name):
 def mitigation_summary(tables, panels, groups):
     """Per method, group and metric: the mean, the share of videos counted as memorized, the change against normal
     (mean change of the twins, Wilcoxon signed-rank p-value), and how many of the videos memorized without mitigation
-    are still memorized with the method."""
+    are still memorized with the method. With several sources, also every role per source."""
     from scipy.stats import wilcoxon
     normal, rows = tables["normal"], []
     for name, table in tables.items():
-        for group, members in groups_of(normal, groups):
+        for group, members in groups_of(normal, groups) + source_groups(normal):
             for column, _, _, above in panels:
                 values, before = table.loc[members, column], normal.loc[members, column]
                 pair = pd.DataFrame({"before": before, "after": values}).dropna()
@@ -859,9 +890,12 @@ def main():
                    help="whose metrics to draw; figures in <out>/plots (normal) or <out>/plots_<experiment>")
 
     c = sub.add_parser("compare", help="figures of the fine-tuned model against the original model, same prompts")
-    c.add_argument("--finetuned", default="outputs/finetune_eval", help="folder with metrics.csv of the fine-tuned model")
-    c.add_argument("--original", default=ORIGINAL_DEFAULT, help="folder with metrics.csv of the original model")
-    c.add_argument("--save-to", default="outputs/finetune_compare", help="folder of the figures and tables")
+    c.add_argument("--finetuned", default=None, help="folder with metrics.csv of the fine-tuned model (default: --out)")
+    c.add_argument("--original", default=None,
+                   help="folder with metrics.csv of the original model (default: <finetuned>_original)")
+    c.add_argument("--save-to", default=None,
+                   help="folder of the figures and tables (default: <finetuned> with _eval -> _compare, "
+                        "e.g. outputs/finetune_compare)")
     c.add_argument("--gsscd-threshold", type=float, default=0.4, help="line in the figures, and what counts as memorized")
     c.add_argument("--ofs-threshold", type=float, default=0.5, help="line in the figures, and what counts as memorized")
     c.add_argument("--groups", type=int, default=5, help="groups of copies")
@@ -871,14 +905,24 @@ def main():
     g = sub.add_parser("mitigation", help="figures of the mitigation methods against no mitigation, same prompts")
     g.add_argument("--experiments", default=DEFAULT_EXPERIMENTS,
                    help="experiments to compare (metrics in --out), normal included")
-    g.add_argument("--original", default=ORIGINAL_DEFAULT,
-                   help="folder with metrics.csv of the original model, drawn as the reference if it exists ('' = none)")
-    g.add_argument("--save-to", default="outputs/finetune_mitigation", help="folder of the figures and the table")
+    g.add_argument("--original", default=None,
+                   help="folder with metrics.csv of the original model, drawn as the reference if it exists ('' = none; "
+                        "default: <out>_original)")
+    g.add_argument("--save-to", default=None,
+                   help="folder of the figures and the table (default: --out with _eval -> _mitigation, "
+                        "e.g. outputs/finetune_mitigation)")
     g.add_argument("--gsscd-threshold", type=float, default=0.4, help="line in the figures, and what counts as memorized")
     g.add_argument("--ofs-threshold", type=float, default=0.5, help="line in the figures, and what counts as memorized")
     g.add_argument("--groups", type=int, default=5, help="groups of copies in the table")
 
     args = parser.parse_args()
+    if args.command == "compare":  # the defaults follow the evaluated folder (see evaluation_folder)
+        args.finetuned = args.finetuned or args.out
+        args.original = original_folder(args.finetuned) if args.original is None else args.original
+        args.save_to = args.save_to or evaluation_folder(args.finetuned, "compare")
+    elif args.command == "mitigation":
+        args.original = original_folder(args.out) if args.original is None else args.original
+        args.save_to = args.save_to or evaluation_folder(args.out, "mitigation")
     {"prompts": run_prompts, "metrics": run_metrics, "plot": run_plot, "compare": run_compare,
      "mitigation": run_mitigation}[args.command](args)
 
