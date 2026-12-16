@@ -1196,10 +1196,20 @@ Every generated video is compared with **the exact 16-frame clip it was fine-tun
 `--k` is 3 by default, the paper's best value. OFS-k is written twice, as `ofs_3` and `ofs_3_nmf`, because the paper reports it
 without and with its natural motion filter, which ignores static frames and camera panning.
 
-**Choices that are not from the paper.** The paper does not give the filter's details, so these are my choices and have not
-been calibrated: a flow is static if its mean length is below 0.5 pixels (`--min-magnitude`), it is panning if the entropy of
-its 36-bin direction histogram, scaled to 0–1, is below 0.5 (`--min-entropy`), the filter is applied to both videos, and a window
-with an ignored flow does not count. The paper also does not say which RAFT weights it used (here: torchvision's `raft_large`,
+**Choices that are not from the paper.** The paper (Sec. 2.2.3) describes the filter, a mean flow length and an entropy of the
+flow directions, each below "a threshold", but gives neither threshold, nor the bins of the histogram, nor how the filter
+enters OFS-k. Here: a flow is static if its mean length is below 0.05 pixels at 256×256 (`--min-magnitude`), it is panning if
+the entropy of its 36-bin direction histogram, scaled to 0–1, is below 0.5 (`--min-entropy`), the filter is applied to both
+videos, and a window with an ignored flow does not count.
+
+The magnitude was 0.5 until 2026-12-16; `outputs/nmf_threshold_study` chose 0.05. For every threshold pair it recomputed
+OFS-3 NMF of all the videos of both runs and of the generated videos against the training clips of *other* samples (pairs that
+cannot be copies). Above a magnitude of 0.05 the share of those unrelated pairs above 0.5 stays flat (16–17% at entropy 0.5),
+while fewer and fewer videos keep a score; below 0.05 it rises. With 0.05 instead of 0.5, the fine-tuned models' duplicated
+samples with a score go from 33% to 56% (256 run) and from 19% to 46% (512 run), background samples from 28% to 49% and from
+7% to 33%. The entropy sets the false positives: 0.6 would halve them (about 8–9%) with fewer videos scored (`grid_256.csv`,
+`grid_512.csv` and `nmf_thresholds.png` in that folder; its scripts `nmf_extract.py`, `nmf_grid.py`, `nmf_plot.py`). Scores
+measured before that date used 0.5: run `metrics` again to compare them with new ones. The paper also does not say which RAFT weights it used (here: torchvision's `raft_large`,
 downloaded the first time) or how many training frames it compares. `webvid.py gsscd` compares more frames, so its numbers are
 not directly comparable.
 
@@ -1218,9 +1228,17 @@ It writes, in `outputs/finetune_eval/`:
 (add `--out <folder>` before `plot` for another run; `--groups` changes the groups of copies; `--title` writes a title above
 every figure):
 
+**Duplicated, not "memorized", in the figures.** The samples of role `memorized` (2–51 copies in the fine-tuning set)
+are called *duplicated samples* in every figure (`memorization_eval.py`, `method_comparison.py`, `quality_eval.py`,
+`loss_histogram.py`, `finetune.py losses`): they were duplicated, but only those above a threshold are memorized, and
+"counted as memorized" in a figure keeps that meaning (above the threshold). The tables keep the role `memorized`
+(column `role`, and names such as `gsscd_memorized`, `memorized_copied_%`); only the group names written into
+`compare_summary.csv`, `mitigation_summary.csv` and `quality_summary.csv` change (`All duplicated`, `Duplicated samples`).
+In `content_vs_motion`, the counts per area are `D` (duplicated) and `B` (background).
+
 | figure | shows |
 |---|---|
-| `distributions` | how the scores of the memorized and background videos are spread |
+| `distributions` | how the scores of the memorized and background videos are spread; the box in each panel: how many of each role are above the threshold, of all videos (a video without an NMF score counts as not above, as in `summary_role.csv`) |
 | `score_vs_copies` | every memorized video against its number of copies, the trend, and the background median |
 | `share_memorized` | the share of videos above the threshold: the background, then groups of copies |
 | `content_vs_motion` | GSSCD against OFS-k for every video, with how many videos fall on each side of the two thresholds |
@@ -1260,11 +1278,11 @@ orange background):
 | `compare_share_memorized` | the share of videos above the threshold, per group, original bar next to fine-tuned bar |
 | `compare_score_vs_copies` | the mean score against the copies for both models; the background is the diamond at 1 copy |
 | `compare_paired` | every video: its original score (x) against its fine-tuned score (y); above the diagonal = the fine-tuning brought it closer to its training clip |
-| `compare_distributions` | the scores of both models, memorized samples on top, background below |
+| `compare_distributions` | the scores of both models, memorized samples on top, background below; the box in each panel: how many videos of each model are above the threshold |
 | `compare_bins_gsscd`, `compare_bins_ofs_3`, `compare_bins_ofs_3_nmf` | does more duplication give more memorization? One figure per metric: the scores per bin of copies (`--bins`, default 10: 2–6, 7–11, ..., 47–51), original box (gray, left) next to fine-tuned box (colored, right), every video as a dot |
 | `paired_metrics.csv` | one row per video with the scores of both models (`gsscd_original`, `gsscd_finetuned`, ...) |
 | `compare_bins.csv` | the numbers of the `compare_bins_*` figures: per bin and metric, both models' videos with a score, mean, median and % above the threshold (of all the videos of the bin: with the filter, a video with no window left counts as not memorized, as in the share figures) |
-| `compare_summary.csv` | per group and metric: both means, the mean change, both shares above the threshold, how many twins went up, and the Wilcoxon signed-rank p-value of the change (is it larger than chance?). With several sources (second fine-tuning), also every role per source as a group of its own (`Background · UCF-101`, `All memorized · OpenVid-1k`, ...) |
+| `compare_summary.csv` | per group and metric: both means, the mean change, both shares above the threshold, how many twins went up, and the Wilcoxon signed-rank p-value of the change (is it larger than chance?). With several sources (second fine-tuning), also every role per source as a group of its own (`Background · UCF-101`, `All duplicated · OpenVid-1k`, ...) |
 
 With the filter, a video is compared only where both models' videos have a window left, so those numbers cover fewer videos.
 
@@ -1317,7 +1335,7 @@ original model, which never saw the duplicates.
 |---|---|
 | `mitigation_share_memorized` | for every method, the share of the memorized samples (blue) and background samples (orange) above the threshold, one panel per metric |
 | `mitigation_score_vs_copies` | one panel per method and metric (GSSCD, OFS-k): the mean score against the copies with the method (blue), without mitigation (dark gray) and from the original model (light gray). The lower the blue line under the dark gray one, the more the method reduces the copying |
-| `mitigation_summary.csv` | per method, group and metric: the mean, the share above the threshold, the mean change against no mitigation and its Wilcoxon p-value (same caption and seed, so each video is compared with its own twin), `memorized_without_mitigation` (how many videos of the group are above the threshold without mitigation) and `still_memorized` (how many of those stay above it with the method). With several sources (second fine-tuning), also every role per source (`All memorized · UCF-101`, ...) |
+| `mitigation_summary.csv` | per method, group and metric: the mean, the share above the threshold, the mean change against no mitigation and its Wilcoxon p-value (same caption and seed, so each video is compared with its own twin), `memorized_without_mitigation` (how many videos of the group are above the threshold without mitigation) and `still_memorized` (how many of those stay above it with the method). With several sources (second fine-tuning), also every role per source (`All duplicated · UCF-101`, ...) |
 
 **Running one method again with other settings** (example: `soften` with `-T 1.2` instead of 2). The other methods and
 `normal/` stay as they are; only the method's own files are moved to an archive folder, so the old results are kept and
@@ -1532,7 +1550,7 @@ python quality_eval.py summary          # table and figures in outputs/finetune_
 
 | file | shows |
 |---|---|
-| `quality_summary.csv` | per row (real training clips, original model, no mitigation, each method) and group (all, memorized samples, background samples): `fvd`, `viclip_mean`, `viclip_std`, the change of ViCLIP against no mitigation with its Wilcoxon p-value (each video against its twin), and `memorized_copied_%` (GSSCD ≥ 0.4). With several sources (second fine-tuning), also `fvd_webvid` (see "Two FVDs" in the second fine-tuning) and the memorized and background samples of every source as groups of their own (`Memorized samples · UCF-101`, ...), with ViCLIP only: an FVD of 50 videos would be too noisy |
+| `quality_summary.csv` | per row (real training clips, original model, no mitigation, each method) and group (all, memorized samples, background samples): `fvd`, `viclip_mean`, `viclip_std`, the change of ViCLIP against no mitigation with its Wilcoxon p-value (each video against its twin), and `memorized_copied_%` (GSSCD ≥ 0.4). With several sources (second fine-tuning), also `fvd_webvid` (see "Two FVDs" in the second fine-tuning) and the memorized and background samples of every source as groups of their own (`Duplicated samples · UCF-101`, ...), with ViCLIP only: an FVD of 50 videos would be too noisy |
 | `quality_scores` | FVD (top) and ViCLIP similarity (bottom) of every row, memorized samples (blue) and background samples (orange) |
 | `quality_vs_memorization` | the trade-off, memorized samples only: how many are still copied (x) against their ViCLIP (left) and FVD (right). The best methods are on the left with the quality of no mitigation; the dashed line is the quality of the real training clips |
 

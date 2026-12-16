@@ -749,7 +749,7 @@ def run_losses(args):
             part = summary[summary["role"] == role]
             ax.errorbar(part["epoch"] + (k - 0.5) * 0.08, part[f"{column}_mean"], yerr=part[f"{column}_ci_half"],
                         fmt="o-", color=colors[role], linewidth=2, markersize=7, capsize=3, markeredgecolor="white",
-                        label=f"{role.capitalize()} videos")
+                        label=("Duplicated" if role == "memorized" else "Background") + " videos")
         if column == "relative":
             ax.axhline(1, color=MUTED, linestyle="--", linewidth=1)
         ax.set_xlabel("Epoch")
@@ -787,7 +787,7 @@ def run_losses(args):
     for role in ["background", "memorized"]:
         part = last[last["role"] == role].groupby("bin")["loss"]
         centers = (part.mean().index + 0.5) * args.timestep_bin
-        ax.plot(centers, part.mean(), "o-", color=colors[role], linewidth=2, markersize=6, label=f"{role.capitalize()} videos")
+        ax.plot(centers, part.mean(), "o-", color=colors[role], linewidth=2, markersize=6, label=("Duplicated" if role == "memorized" else "Background") + " videos")
     ax.set_yscale("log")
     ax.set_xlabel("Diffusion timestep (0 = clean, 999 = pure noise)")
     ax.set_ylabel("Mean loss (log scale)")

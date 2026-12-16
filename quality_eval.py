@@ -252,7 +252,7 @@ def run_metrics(args):
 # Part 4: the table and the figures
 # ------------------------------------------------------------------------------------------------------------------
 
-GROUPS = [("All", None), ("Memorized samples", "memorized"), ("Background samples", "background")]
+GROUPS = [("All", None), ("Duplicated samples", "memorized"), ("Background samples", "background")]
 
 
 def label_of(name):
@@ -296,7 +296,7 @@ def quality_summary(results, reference, reference_sources):
     share of memorized samples copied (GSSCD). When the videos come from several sources, also fvd_webvid: the FVD of
     the group's WebVid videos against the WebVid videos of the reference only (the other sources are a small part of
     the reference, so the main FVD mostly measures how WebVid-like the videos are), and the memorized and background
-    samples of every source as groups of their own ("Memorized samples · UCF-101", ...), with ViCLIP only: an FVD of
+    samples of every source as groups of their own ("Duplicated samples · UCF-101", ...), with ViCLIP only: an FVD of
     50 videos would be too noisy."""
     from scipy.stats import wilcoxon
     rows = []
@@ -325,7 +325,7 @@ def quality_summary(results, reference, reference_sources):
                 change = similarity.to_numpy() - normal.loc[members, "viclip"].to_numpy()
                 row["viclip_change_vs_normal"] = change.mean()
                 row["wilcoxon_p_vs_normal"] = wilcoxon(change).pvalue if np.any(change) else np.nan
-            row["memorized_copied_%"] = copied if group == "Memorized samples" else np.nan
+            row["memorized_copied_%"] = copied if group == "Duplicated samples" else np.nan
             rows.append(row)
     return pd.DataFrame(rows)
 
@@ -337,7 +337,7 @@ def plot_quality_bars(summary, plt):
     fig, axes = plt.subplots(2, 1, figsize=(max(9, 1.55 * len(names)), 8.6), sharex=True)
     for ax, (column, title) in zip(axes, [("fvd", "FVD against the real reference clips (lower = more realistic)"),
                                           ("viclip_mean", "Mean ViCLIP similarity to the caption (higher = matches the caption better)")]):
-        for offset, group, color in [(-0.19, "Memorized samples", MEMORIZED_COLOR), (0.19, "Background samples", BACKGROUND_COLOR)]:
+        for offset, group, color in [(-0.19, "Duplicated samples", MEMORIZED_COLOR), (0.19, "Background samples", BACKGROUND_COLOR)]:
             values = [summary.loc[(summary["name"] == n) & (summary["group"] == group), column].iloc[0] for n in names]
             bars = ax.bar(x + offset, values, width=0.36, color=color, label=group)
             ax.bar_label(bars, labels=[f"{v:.0f}" if column == "fvd" else f"{v:.3f}" for v in values],
@@ -363,8 +363,8 @@ def plot_quality_bars(summary, plt):
 def plot_quality_vs_memorization(summary, plt):
     """The trade-off, memorized samples only: how often their training clip is still copied (x) against their quality
     (y). The best place is low copying with good quality: left, and high for ViCLIP / low for FVD."""
-    rows = summary[(summary["group"] == "Memorized samples") & summary["memorized_copied_%"].notna()]
-    training = summary[(summary["name"] == "training") & (summary["group"] == "Memorized samples")]
+    rows = summary[(summary["group"] == "Duplicated samples") & summary["memorized_copied_%"].notna()]
+    training = summary[(summary["name"] == "training") & (summary["group"] == "Duplicated samples")]
     fig, axes = plt.subplots(1, 2, figsize=(13, 5.2))
     for ax, (column, title) in zip(axes, [("viclip_mean", "ViCLIP similarity (higher is better)"),
                                           ("fvd", "FVD (lower is better)")]):
@@ -387,11 +387,11 @@ def plot_quality_vs_memorization(summary, plt):
             ax.text(0.99, training[column].iloc[0], "real training clips", transform=ax.get_yaxis_transform(),
                     ha="right", va="bottom", fontsize=10, color=MUTED)
         ax.set_title(title, loc="left")
-        ax.set_xlabel("Memorized samples still copied (% with GSSCD ≥ threshold)")
+        ax.set_xlabel("Duplicated samples still copied (% with GSSCD ≥ threshold)")
         ax.set_xlim(-5, max(100, rows["memorized_copied_%"].max() + 10))
         ax.margins(y=0.15)
-    axes[0].set_ylabel("Memorized samples: mean ViCLIP similarity")
-    axes[1].set_ylabel("Memorized samples: FVD")
+    axes[0].set_ylabel("Duplicated samples: mean ViCLIP similarity")
+    axes[1].set_ylabel("Duplicated samples: FVD")
     fig.tight_layout()
     return fig
 

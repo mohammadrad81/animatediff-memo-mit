@@ -45,7 +45,9 @@ OVERLAY_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a1
 OVERLAY_LINES = ["-", "--", ":", "-."]
 OVERLAY_MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
 DEFAULT_OVERLAY = "guard,noise,noise_above,sail,sail_above"
-MEASURES = {"threshold": "% of memorized samples above the threshold", "mean": "mean score of the memorized samples"}
+# In the figures, the samples of role "memorized" (2+ copies in the fine-tuning set) are called "duplicated": only
+# those above a threshold are counted as memorized. The tables keep the role's name.
+MEASURES = {"threshold": "% of duplicated samples above the threshold", "mean": "mean score of the duplicated samples"}
 QUALITY = [("viclip_memorized", "Caption match\n(memorized)"), ("fvd_memorized", "Realism\n(memorized)"),
            ("viclip_background", "Caption match\n(background)"), ("fvd_background", "Realism\n(background)")]
 COMBINED = [("memorization_removed", "Memorization\nremoved"), ("quality_kept", "Quality\nkept")]
@@ -405,7 +407,7 @@ def polygon(ax, angles, values, color, **style):
 
 
 def radar_title(measure, scaling):
-    return f"Memorized samples. {RADAR_SCALINGS[scaling]}.\nGSSCD and OFS: {MEASURES[measure]}"
+    return f"Duplicated samples. {RADAR_SCALINGS[scaling]}.\nGSSCD and OFS: {MEASURES[measure]}"
 
 
 def plot_radar_grid(values, names, labels, measure, scaling, plt):
@@ -489,7 +491,7 @@ def plot_radar_overlay(values, names, labels, methods, measure, scaling, plt):
 
 def interval_note(confidence, memorized):
     """The caption of the interval bars; memorized: the number of memorized samples (the n of the intervals)."""
-    return (f"Bars: {confidence:.0%} confidence interval of each mean (t-interval over the videos: {memorized} memorized "
+    return (f"Bars: {confidence:.0%} confidence interval of each mean (t-interval over the videos: {memorized} duplicated "
             "samples, for OFS NMF only those with a window left).")
 
 
@@ -519,7 +521,7 @@ def plot_tradeoff_grid(raw, intervals, note_ci, names, columns, metrics, trainin
     if panels is None:
         panels = [(raw, intervals, training, None)] * len(metrics)
     copied = panels[0][3] is not None
-    who = "Copied samples" if copied else "Memorized samples"
+    who = "Copied samples" if copied else "Duplicated samples"
     shown = [i for i, name in enumerate(names) if not (hide_original and name == "original")]
     bars = {}  # (row, column of the panels): points along the interval bars of that panel
     fig, axes = plt.subplots(2, len(metrics), figsize=(5.6 * len(metrics), 10), squeeze=False)
@@ -568,7 +570,7 @@ def plot_tradeoff_grid(raw, intervals, note_ci, names, columns, metrics, trainin
     if measure == "mean":
         note += " " + note_ci.replace(").", "; FVD is not a mean: none).")
     if copied:  # every column has its own videos: the scores of different columns are not of the same samples
-        note += ("\nEach column: only the memorized samples that no mitigation copies on its metric (n in the title); "
+        note += ("\nEach column: only the duplicated samples copied without mitigation on its metric (n in the title); "
                  "every point and the real training clips are over those samples. FVD of few videos is biased upwards: "
                  "compare it within a column only.")
     fig.text(0.5, 0.035, note, ha="center", fontsize=10, color=MUTED)
@@ -610,8 +612,8 @@ def plot_thresholds(raw, intervals, note_ci, scaled, names, columns, metrics, me
     what = "% above the threshold" if measure == "threshold" else "mean score"
     panels = ([(f"{column}_{measure}", f"{title}: {what}", "lower = less copying") for column, title, _ in metrics]
               + [(a, "Memorization removed (combined)", "1 = as the original model"),
-                 ("viclip_memorized", "Caption match (ViCLIP), memorized", "higher is better"),
-                 ("fvd_memorized", "Realism (FVD), memorized", "lower is better"),
+                 ("viclip_memorized", "Caption match (ViCLIP), duplicated", "higher is better"),
+                 ("fvd_memorized", "Realism (FVD), duplicated", "lower is better"),
                  ("viclip_background", "Caption match (ViCLIP), background", "higher is better"),
                  ("fvd_background", "Realism (FVD), background", "lower is better"),
                  (b, "Quality kept (combined)", "1 = as without mitigation")])
@@ -696,8 +698,8 @@ def plot_content_vs_motion(raw, intervals, note_ci, names, columns, metrics, mea
             ax.axhline(threshold, color=MUTED, linestyle=(0, (1, 2)), linewidth=1.1)
         ax.margins(0.12)
         unit = "above the threshold (%)" if measure == "threshold" else "mean"
-        ax.set_xlabel(f"Memorized samples: GSSCD {unit}")
-        ax.set_ylabel(f"Memorized samples: {title.replace(' (motion)', '').replace(' with natural motion filter', ' NMF')} {unit}")
+        ax.set_xlabel(f"Duplicated samples: GSSCD {unit}")
+        ax.set_ylabel(f"Duplicated samples: {title.replace(' (motion)', '').replace(' with natural motion filter', ' NMF')} {unit}")
         ax.set_title(f"GSSCD against {title.replace('(motion)', '').strip()}", loc="left")
     note = "Arrows start at no mitigation; lower and further left = less copying."
     if measure == "mean":

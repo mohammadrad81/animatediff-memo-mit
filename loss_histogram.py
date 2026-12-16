@@ -37,7 +37,7 @@ FAMILIES = {
     "noise": (("noise", "noise_above"), "Noise", "||eps_cond - eps_null|| at the start"),
     "sail": (("sail", "sail_above"), "SAIL", "||eps~(x + d)|| + alpha ||x|| at the start"),
 }
-ROLES = [("memorized", "Memorized", MEMORIZED_COLOR), ("background", "Background", BACKGROUND_COLOR)]
+ROLES = [("memorized", "Duplicated", MEMORIZED_COLOR), ("background", "Background", BACKGROUND_COLOR)]
 REDUCE = {"max": "highest frame", "mean": "mean over the frames"}
 
 
@@ -93,7 +93,7 @@ NOTE = ("Loss of the normal initial noise, before any step. A video is changed o
 
 
 def draw_histogram(ax, table, family, edges):
-    """Memorized and background videos on one panel, both on the same bins."""
+    """Duplicated and background videos on one panel, both on the same bins."""
     for role, label, color in ROLES:
         v = table.loc[table["role"] == role, family].dropna()
         if v.empty:

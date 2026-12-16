@@ -295,6 +295,9 @@ def run_metrics(args):
 # ------------------------------------------------------------------------------------------------------------------
 
 MEMORIZED_COLOR, BACKGROUND_COLOR = "#2a78d6", "#eb6834"
+# The samples of role "memorized" (2+ copies in the fine-tuning set) are called "duplicated" in the figures: they were
+# duplicated, but only those above a threshold are counted as memorized. The tables keep the role "memorized".
+ROLE_NAMES = {"memorized": "duplicated", "background": "background"}
 INK, MUTED, GRID = "#0b0b0b", "#52514e", "#e6e5e0"
 
 
@@ -314,20 +317,38 @@ def legend_below(fig, ax):
     fig.tight_layout(rect=(0, 0.09, 1, 1))
 
 
+def above_text(values, threshold, inclusive):
+    """'k of n (p%)' above the threshold, of all n videos: a video without a score counts as not above (as the
+    summary tables count it), and '; m scored' says how many have one when that is fewer."""
+    scored = values.dropna()
+    k = int((scored >= threshold).sum() if inclusive else (scored > threshold).sum())
+    text = f"{k} of {len(values)} ({100 * k / max(len(values), 1):.0f}%)"
+    return text[:-1] + (f"; {len(scored)} scored)" if len(scored) < len(values) else ")")
+
+
+def above_box(ax, lines):
+    """The counts above the threshold, in the top right corner of a panel, above the bars (call it after drawing them)."""
+    ax.set_ylim(top=ax.get_ylim()[1] / (1 - 0.075 * (len(lines) + 1)))  # room for the box, so that it covers no bar
+    ax.text(0.98, 0.97, "\n".join(lines), transform=ax.transAxes, ha="right", va="top", fontsize=9.5, color=INK,
+            bbox=dict(boxstyle="round,pad=0.35", facecolor="white", edgecolor=GRID, alpha=0.9), zorder=5)
+
+
 def plot_distributions(df, panels, plt):
     """How the scores of the memorized and the background videos are spread."""
     fig, axes = plt.subplots(1, 3, figsize=(14, 4.4), sharey=False)
     bins = np.arange(-1, 1.0001, 0.05)
     for ax, (column, title, threshold, _) in zip(axes, panels):
-        for role, color, label in [("memorized", MEMORIZED_COLOR, "Memorized"), ("background", BACKGROUND_COLOR, "Background")]:
+        for role, color, label in [("memorized", MEMORIZED_COLOR, "Duplicated"), ("background", BACKGROUND_COLOR, "Background")]:
             values = df.loc[df["role"] == role, column].dropna()
             ax.hist(values, bins=bins, histtype="step", linewidth=2, color=color, label=label)
             ax.hist(values, bins=bins, color=color, alpha=0.15)
         ax.axvline(threshold, color=MUTED, linestyle="--", linewidth=1.2, label="Threshold of the paper")
-        ax.text(threshold, 0.99, f" {threshold:g}", transform=ax.get_xaxis_transform(), va="top", color=MUTED)
         ax.set_title(title, loc="left")
+        sign = "≥" if column == "gsscd" else ">"
+        above_box(ax, [f"{sign} {threshold:g}:"] + [f"{name} {above_text(df.loc[df['role'] == role, column], threshold, column == 'gsscd')}"
+                                                     for role, name in [("memorized", "duplicated"), ("background", "background")]])
         counts = df.dropna(subset=[column])["role"].value_counts()
-        ax.set_xlabel(f"Score (n = {counts['memorized']} memorized, {counts['background']} background)")
+        ax.set_xlabel(f"Score (n = {counts['memorized']} duplicated, {counts['background']} background)")
         ax.set_xlim(max(-1, df[column].min() - 0.05), 1)
     axes[0].set_ylabel("Videos")
     legend_below(fig, axes[0])
@@ -342,7 +363,7 @@ def plot_copies(df, panels, plt):
     for ax, (column, title, threshold, _) in zip(axes, panels):
         # The trend: the mean of 5 neighbouring numbers of copies (a single level has only a few videos).
         trend = memorized.groupby("copies")[column].mean().reindex(levels).rolling(5, center=True, min_periods=1).mean()
-        ax.scatter(memorized["copies"], memorized[column], s=22, color=MEMORIZED_COLOR, alpha=0.35, linewidths=0, label="One memorized video")
+        ax.scatter(memorized["copies"], memorized[column], s=22, color=MEMORIZED_COLOR, alpha=0.35, linewidths=0, label="One duplicated video")
         ax.plot(levels, trend, color=MEMORIZED_COLOR, linewidth=2.5, label="Trend (mean over 5 levels)")
         ax.axhline(background[column].median(), color=BACKGROUND_COLOR, linewidth=2, label="Background median")
         ax.axhline(threshold, color=MUTED, linestyle="--", linewidth=1.2, label="Threshold of the paper")
@@ -383,7 +404,7 @@ def plot_content_vs_motion(df, panels, plt):
     """Content and motion together: every video, with the counts in the four areas the two thresholds make."""
     (x, _, x_threshold, x_memorized), (y, _, y_threshold, y_memorized) = panels[:2]
     fig, ax = plt.subplots(figsize=(8, 6.2))
-    for role, color, label in [("background", BACKGROUND_COLOR, "Background"), ("memorized", MEMORIZED_COLOR, "Memorized")]:
+    for role, color, label in [("background", BACKGROUND_COLOR, "Background"), ("memorized", MEMORIZED_COLOR, "Duplicated")]:
         rows = df["role"] == role
         ax.scatter(df.loc[rows, x], df.loc[rows, y], s=42, color=color, edgecolors="white", linewidths=0.8, label=label)
     ax.axvline(x_threshold, color=MUTED, linestyle="--", linewidth=1.2)
@@ -392,7 +413,7 @@ def plot_content_vs_motion(df, panels, plt):
     ax.set_ylabel(panels[1][1])
     ax.set_xlim(min(-0.08, df[x].min() - 0.03), 1)
     ax.set_ylim(min(-0.1, df[y].min() - 0.32), 1.2)  # room for the labels of the two lower areas
-    # One label per area: how many memorized (M) and background (B) videos fall into it.
+    # One label per area: how many duplicated (D) and background (B) videos fall into it.
     bottom = ax.get_ylim()[0] + 0.02
     corners = [(False, True, ax.get_xlim()[0] + 0.015, 1.17, "left", "top", "Motion only"),
                (True, True, 0.985, 1.17, "right", "top", "Content and motion"),
@@ -400,7 +421,7 @@ def plot_content_vs_motion(df, panels, plt):
                (True, False, 0.985, bottom, "right", "bottom", "Content only")]
     for content, motion, tx, ty, ha, va, name in corners:
         rows = (x_memorized == content) & (y_memorized == motion)
-        ax.text(tx, ty, f"{name}\nM {(rows & (df['role'] == 'memorized')).sum()}  ·  B {(rows & (df['role'] == 'background')).sum()}",
+        ax.text(tx, ty, f"{name}\nD {(rows & (df['role'] == 'memorized')).sum()}  ·  B {(rows & (df['role'] == 'background')).sum()}",
                 ha=ha, va=va, fontsize=11, color=INK, bbox=dict(facecolor="white", edgecolor="none", alpha=0.85, pad=2))
     ax.legend(frameon=False, loc="center left", bbox_to_anchor=(1.0, 0.5))
     fig.tight_layout()
@@ -483,7 +504,7 @@ def paired_metrics(args):
 def groups_of(df, groups):
     """(name, rows): the background, all the memorized samples, then the memorized samples grouped by their copies."""
     levels = np.array_split(np.sort(df.loc[df["role"] == "memorized", "copies"].unique()), groups)
-    return ([("Background\n(1 copy)", df["role"] == "background"), ("All\nmemorized", df["role"] == "memorized")] +
+    return ([("Background\n(1 copy)", df["role"] == "background"), ("All\nduplicated", df["role"] == "memorized")] +
             [(f"{l[0]}–{l[-1]}", (df["role"] == "memorized") & df["copies"].isin(l)) for l in levels])
 
 
@@ -493,7 +514,7 @@ def source_groups(df):
     if "source" not in df or df["source"].nunique() < 2:
         return []
     groups = []
-    for role, name in [("background", "Background"), ("memorized", "All memorized")]:
+    for role, name in [("background", "Background"), ("memorized", "All duplicated")]:
         for source in SOURCES:
             rows = (df["role"] == role) & (df["source"] == source)
             if rows.any():
@@ -540,7 +561,7 @@ def plot_compare_copies(df, panels, plt):
             # The mean of 5 neighbouring numbers of copies, as in score_vs_copies (a single level has only 4 videos).
             trend = memorized.groupby("copies")[values].mean().reindex(levels).rolling(5, center=True, min_periods=1).mean()
             # Gaps: no video of these copies has a score (with the filter, a video can have no window left).
-            ax.plot(levels, trend, color=line_color, linewidth=2.5, label=f"{label}: memorized samples")
+            ax.plot(levels, trend, color=line_color, linewidth=2.5, label=f"{label}: duplicated samples")
             lowest = min(lowest, trend.min() - 0.05)
             ax.scatter([1], [background[values].mean()], marker="D", s=70, color=dot_color, edgecolors="white",
                        linewidths=1, zorder=3, label=f"{label}: background (1 copy)")
@@ -566,7 +587,7 @@ def plot_compare_paired(df, panels, plt):
         ax.axvline(threshold, color=MUTED, linestyle="--", linewidth=1.2)
         ax.axhline(threshold, color=MUTED, linestyle="--", linewidth=1.2, label="Threshold of the paper")
         counts = []
-        for role, color, label in [("background", BACKGROUND_COLOR, "Background"), ("memorized", MEMORIZED_COLOR, "Memorized")]:
+        for role, color, label in [("background", BACKGROUND_COLOR, "Background"), ("memorized", MEMORIZED_COLOR, "Duplicated")]:
             rows = both[both["role"] == role]
             ax.scatter(rows[f"{column}_original"], rows[f"{column}_finetuned"], s=30, color=color, edgecolors="white",
                        linewidths=0.6, label=label)
@@ -587,7 +608,7 @@ def plot_compare_distributions(df, panels, plt):
     """How the scores are spread, original (gray) against fine-tuned (colored): memorized samples on top, background below."""
     fig, axes = plt.subplots(2, 3, figsize=(15, 7.6), sharex="col")
     bins = np.arange(-1, 1.0001, 0.05)
-    for r, (role, color, name) in enumerate([("memorized", MEMORIZED_COLOR, "Memorized samples"),
+    for r, (role, color, name) in enumerate([("memorized", MEMORIZED_COLOR, "Duplicated samples"),
                                              ("background", BACKGROUND_COLOR, "Background samples")]):
         for ax, (column, title, threshold, _) in zip(axes[r], panels):
             rows = df[df["role"] == role]
@@ -596,10 +617,13 @@ def plot_compare_distributions(df, panels, plt):
                 c = ORIGINAL_COLOR if model == "original" else color
                 values = rows[f"{column}_{model}"].dropna()
                 ax.hist(values, bins=bins, histtype="step", linewidth=2, color=c,
-                        label=label if model == "original" else f"{label}, {role} samples")
+                        label=label if model == "original" else f"{label}, {ROLE_NAMES[role]} samples")
                 ax.hist(values, bins=bins, color=c, alpha=0.15)
                 n.append(len(values))
             ax.axvline(threshold, color=MUTED, linestyle="--", linewidth=1.2, label="Threshold of the paper")
+            sign = "≥" if column == "gsscd" else ">"
+            above_box(ax, [f"{sign} {threshold:g}:"] + [f"{label.split()[0].lower()} {above_text(rows[f'{column}_{model}'], threshold, column == 'gsscd')}"
+                                                         for model, label in MODELS])
             ax.set_title(f"{name} · {title}", loc="left", fontsize=12.5)
             ax.set_xlim(max(-1, df[[f"{column}_original", f"{column}_finetuned"]].min().min() - 0.05), 1)
             ax.set_xlabel(f"Score (n = {n[0]} original, {n[1]} fine-tuned)", fontsize=11)
@@ -660,7 +684,7 @@ def plot_compare_bins(df, panel, bins, plt):
     ax.set_ylabel("Score")
     ax.grid(False, axis="x")
     legend = [Patch(facecolor=ORIGINAL_COLOR, alpha=0.6, label="Original model (left box)"),
-              Patch(facecolor=MEMORIZED_COLOR, alpha=0.6, label="Fine-tuned model, memorized samples (right box)"),
+              Patch(facecolor=MEMORIZED_COLOR, alpha=0.6, label="Fine-tuned model, duplicated samples (right box)"),
               Patch(facecolor=BACKGROUND_COLOR, alpha=0.6, label="Fine-tuned model, background samples (right box)"),
               Line2D([], [], color=MUTED, linestyle="--", linewidth=1.2, label="Threshold of the paper")]
     fig.legend(handles=legend, frameon=False, ncol=4, loc="lower center", fontsize=10.5)
@@ -780,13 +804,13 @@ def mitigation_summary(tables, panels, groups):
 
 
 def plot_mitigation_share(tables, panels, plt):
-    """The share of videos counted as memorized for every method: memorized samples (blue) and background (orange)."""
+    """The share of videos counted as memorized for every method: duplicated samples (blue) and background (orange)."""
     names = list(tables)
     x = np.arange(len(names))
     roles = tables["normal"]["role"]
     fig, axes = plt.subplots(len(panels), 1, figsize=(max(9, 1.6 * len(names)), 4.1 * len(panels)), sharex=True)
     for ax, (column, title, _, above) in zip(axes, panels):
-        for offset, role, color, label in [(-0.19, "memorized", MEMORIZED_COLOR, "Memorized samples (2–51 copies)"),
+        for offset, role, color, label in [(-0.19, "memorized", MEMORIZED_COLOR, "Duplicated samples (2–51 copies)"),
                                            (0.19, "background", BACKGROUND_COLOR, "Background samples (1 copy)")]:
             shares = [100 * above(tables[n][column])[roles == role].mean() for n in names]
             bars = ax.bar(x + offset, shares, width=0.36, color=color, label=label)
@@ -844,7 +868,7 @@ def run_mitigation(args):
     os.makedirs(args.save_to, exist_ok=True)
     summary = mitigation_summary(tables, panels, args.groups)
     summary.to_csv(os.path.join(args.save_to, "mitigation_summary.csv"), index=False, float_format="%.4g")
-    main_rows = summary[summary["group"].isin(["Background (1 copy)", "All memorized"])]
+    main_rows = summary[summary["group"].isin(["Background (1 copy)", "All duplicated"])]
     with pd.option_context("display.width", 250, "display.max_columns", None, "display.max_rows", None):
         print(main_rows.round(3).to_string(index=False))
     figures = {"mitigation_share_memorized": plot_mitigation_share(tables, panels, plt)}
@@ -874,8 +898,12 @@ def main():
     m.add_argument("--k", type=int, default=3, help="flows per window of OFS-k (the paper's best: 3)")
     m.add_argument("--gsscd-threshold", type=float, default=0.4, help="GSSCD from which content is memorized (paper: 0.4)")
     m.add_argument("--ofs-threshold", type=float, default=0.5, help="OFS-k above which motion is memorized (paper: 0.5)")
-    m.add_argument("--min-magnitude", type=float, default=0.5,
-                   help="natural motion filter: mean flow length in pixels below which a flow is static (not in the paper)")
+    # 0.05 / 0.5 from outputs/nmf_threshold_study (2026-12-16): above a magnitude of 0.05 the false positives on unrelated
+    # pairs stay flat while ever fewer videos keep a score (the earlier default, 0.5, left 7% of the 512 run's background
+    # videos with a score); the entropy sets the false positives (0.5: about 16% of the unrelated pairs above 0.5).
+    m.add_argument("--min-magnitude", type=float, default=0.05,
+                   help="natural motion filter: mean flow length in pixels below which a flow is static (not in the paper; "
+                        "until 2026-12-16 the default was 0.5)")
     m.add_argument("--min-entropy", type=float, default=0.5,
                    help="natural motion filter: direction entropy, 0 to 1, below which a flow is panning (not in the paper)")
     m.add_argument("--sscd-weights", default="data/webvid/models/sscd_disc_mixup.classy.pt",
