@@ -2,7 +2,7 @@
 summary scatter, content against motion, and a scorecard. See section 10 of README.md (step 9).
 
 It reads only the results of the earlier steps (no GPU, no videos):
-  <out>/metrics[_<method>].csv                memorization_eval.py metrics   (GSSCD, OFS-k, OFS-k with the filter)
+  <out>/metrics[_<method>].csv                memorization_eval.py metrics   (GSSCD, Seq-SSCD-K, OFS-k, OFS-k NMF)
   <out>/quality[_<method>].csv, i3d_features[_<method>].npy     quality_eval.py metrics   (ViCLIP, I3D for FVD)
   <original>/metrics.csv, quality.csv, i3d_features.npy         the original model: the memorization reference
   <quality>/fvd_reference.npz, i3d_training.npy, quality_training.csv     quality_eval.py reference
@@ -10,10 +10,14 @@ It reads only the results of the earlier steps (no GPU, no videos):
   python method_comparison.py            figures and tradeoff_summary.csv in outputs/finetune_tradeoff
 
 Every figure is drawn twice, with two ways of measuring the memorization of the memorized samples:
-  *_threshold   the percentage of memorized samples above the paper's threshold (GSSCD >= 0.4, OFS > 0.5)
-  *_mean        the mean score (GSSCD, OFS) of the memorized samples
+  *_threshold   the percentage of memorized samples above the threshold (GSSCD >= 0.4, Seq-SSCD-4 >= 0.36, OFS > 0.5)
+  *_mean        the mean score (GSSCD, Seq-SSCD-K, OFS) of the memorized samples
 
-The seven axes, all scaled so that higher is better:
+Seq-SSCD-K is drawn when every table has it (tables measured before 2026-12-16 do not). It is an axis of its own, but
+not part of the combined "memorization removed" score, which stays the mean of the GSSCD, OFS-k and OFS-k NMF axes (as
+before Seq-SSCD-K was added, so that the combined scores stay comparable).
+
+The axes (seven, or eight with Seq-SSCD-K), all scaled so that higher is better:
   memorization (memorized samples): (no mitigation - method) / (no mitigation - original model)
       0 = copies as much as without mitigation, 1 = as little as the original model, which never saw the duplicates
       (above 1: less than the original model, which usually means the video lost its content)
@@ -31,7 +35,7 @@ import numpy as np
 import pandas as pd
 
 from memorization_eval import (EXPERIMENTS, GRID, INK, MEMORIZED_COLOR, MUTED, NO_MITIGATION_COLOR, ORIGINAL_COLOR,
-                               evaluation_folder, experiment_label, is_experiment, original_folder, pyplot, read_metrics,
+                               SEQ_THRESHOLD, at_least, evaluation_folder, experiment_label, is_experiment, original_folder, pyplot, read_metrics,
                                result_file, save_figures, threshold_variant)
 from quality_eval import frechet_distance
 from video_sources import source_of
@@ -58,18 +62,37 @@ REFERENCES = ("normal", "original")
 # Part 1: the scores
 # ------------------------------------------------------------------------------------------------------------------
 
-def memorization_metrics(table, args):
-    """[(column, title, threshold)] of GSSCD, OFS-k and OFS-k with the natural motion filter."""
+def memorization_metrics(tables, args):
+    """[(column, title, threshold)] of GSSCD, Seq-SSCD-K (if every table has it), OFS-k and OFS-k with the natural
+    motion filter."""
+    table = tables[0]
     ofs = next(c for c in table.columns if re.fullmatch(r"ofs_\d+", c))
     k = ofs.split("_")[1]
-    return [("gsscd", "GSSCD (content)", args.gsscd_threshold), (ofs, f"OFS-{k} (motion)", args.ofs_threshold),
-            (f"{ofs}_nmf", f"OFS-{k} with natural motion filter", args.ofs_threshold)]
+    seq = [c for c in table.columns if re.fullmatch(r"seq_sscd_\d+", c)]
+    lacking = [c for c in seq if not all(c in t.columns for t in tables)]
+    if lacking:
+        print(f"not drawn: {', '.join(lacking)} (some metrics tables do not have it: run memorization_eval.py metrics again)")
+    return ([("gsscd", "GSSCD (content)", args.gsscd_threshold)] +
+            [(c, f"Seq-SSCD-{c.split('_')[2]} (content)", args.seq_threshold) for c in seq if c not in lacking] +
+            [(ofs, f"OFS-{k} (motion)", args.ofs_threshold),
+             (f"{ofs}_nmf", f"OFS-{k} with natural motion filter", args.ofs_threshold)])
+
+
+def in_combined(column):
+    """Whether a metric enters the combined "memorization removed" score: GSSCD, OFS-k and OFS-k NMF; not Seq-SSCD-K."""
+    return not column.startswith("seq_sscd_")
+
+
+def short_name(title):
+    """GSSCD, Seq-SSCD-4, OFS-3, OFS-3 NMF: the title of a metric without what it measures."""
+    return title.split(" (")[0].replace(" with natural motion filter", " NMF")
 
 
 def above(column, values, threshold):
-    """Counted as memorized, as in memorization_eval.py: GSSCD >= threshold, OFS > threshold; no score = False."""
+    """Counted as memorized, as in memorization_eval.py: GSSCD and Seq-SSCD-K >= threshold, OFS > threshold; no score
+    = False."""
     with np.errstate(invalid="ignore"):
-        return values >= threshold if column == "gsscd" else values > threshold
+        return values >= threshold if at_least(column) else values > threshold
 
 
 def aligned(table, order, what):
@@ -235,7 +258,8 @@ def mean_intervals(row, metrics, roles, columns, confidence, memorized=None):
 
 
 def normalized(raw, names, columns, metrics, measure):
-    """[rows, 7 axes + 2 combined]: the axes scaled to higher = better (see the top of the file)."""
+    """[rows, axes + 2 combined]: the axes scaled to higher = better (see the top of the file). The memorization
+    combined score is the mean of the metrics in_combined (not Seq-SSCD-K)."""
     col = {c: k for k, c in enumerate(columns)}
     normal, original = raw[names.index("normal")], raw[names.index("original")]
     out = []
@@ -248,7 +272,8 @@ def normalized(raw, names, columns, metrics, measure):
             out.append(raw[:, k] / normal[k] if column.startswith("viclip") else normal[k] / raw[:, k])
     out = np.stack(out, axis=-1)
     n = len(metrics)
-    return np.concatenate([out, out[:, :n].mean(-1, keepdims=True), out[:, n:].mean(-1, keepdims=True)], axis=-1)
+    combined = [a for a, (column, _, _) in enumerate(metrics) if in_combined(column)]
+    return np.concatenate([out, out[:, combined].mean(-1, keepdims=True), out[:, n:].mean(-1, keepdims=True)], axis=-1)
 
 
 def summary_table(raw, intervals, confidence, scaled, names, columns, metrics, training, reference, roles, fvd_videos):
@@ -345,7 +370,8 @@ RADAR_SCALINGS = {"raw": "Not scaled (FVD divided by its maximum over all rows)"
 
 
 def radar_values(raw, columns, metrics, measure, scaling):
-    """[rows, 5]: ViCLIP, GSSCD, OFS-k, OFS-k NMF and FVD of the memorized samples. GSSCD and OFS are the mean score
+    """[rows, 5 or 6]: ViCLIP, GSSCD, (Seq-SSCD-K,) OFS-k, OFS-k NMF and FVD of the memorized samples. The memorization
+    metrics are the mean score
     (measure "mean") or the fraction of videos above the threshold (measure "threshold", the % as a fraction). FVD is
     divided by its maximum over the rows (all methods, no mitigation and the original model) to share the axis range;
     with scaling "max", every axis is divided by its maximum over the rows."""
@@ -364,10 +390,9 @@ def radar_values(raw, columns, metrics, measure, scaling):
 
 def radar_labels(metrics, measure, maxima, names):
     """The axis labels: the metric, what is shown, its direction, and the maximum it is divided by (and whose it is)."""
-    k = metrics[1][0].split("_")[1]
-    shown = ["mean"] + [("mean" if measure == "mean" else f"fraction {'≥' if i == 0 else '>'} {metrics[i][2]:g}")
-                        for i in range(len(metrics))] + [""]
-    metric = ["ViCLIP", "GSSCD", f"OFS-{k}", f"OFS-{k} NMF", "FVD"]
+    shown = ["mean"] + [("mean" if measure == "mean" else f"fraction {'≥' if at_least(column) else '>'} {threshold:g}")
+                        for column, _, threshold in metrics] + [""]
+    metric = ["ViCLIP"] + [short_name(title) for _, title, _ in metrics] + ["FVD"]
     direction = ["higher is better"] + ["lower = less copying"] * len(metrics) + ["lower is better"]
     labels = []
     for a, name in enumerate(metric):
@@ -407,7 +432,7 @@ def polygon(ax, angles, values, color, **style):
 
 
 def radar_title(measure, scaling):
-    return f"Duplicated samples. {RADAR_SCALINGS[scaling]}.\nGSSCD and OFS: {MEASURES[measure]}"
+    return f"Duplicated samples. {RADAR_SCALINGS[scaling]}.\nMemorization metrics: {MEASURES[measure]}"
 
 
 def plot_radar_grid(values, names, labels, measure, scaling, plt):
@@ -549,14 +574,13 @@ def plot_tradeoff_grid(raw, intervals, note_ci, names, columns, metrics, trainin
                 ax.invert_yaxis()
             ax.margins(x=0.12, y=0.12)
             if r == 0:
-                short = title.split(' (')[0].replace(' with natural motion filter', ' NMF')
-                rule = f"{short} {'≥' if column == 'gsscd' else '>'} {threshold:g}"
+                rule = f"{short_name(title)} {'≥' if at_least(column) else '>'} {threshold:g}"
                 ax.set_title(title + (f"\nn = {int(mask.sum())} copied without mitigation ({rule})" if copied else ""),
                              loc="left")
             if c == 0:
                 ax.set_ylabel(f"{who}: {y_title}")
             ax.set_xlabel(f"{who} above the threshold (%)" if measure == "threshold"
-                          else f"{who}: mean {title.split(' (')[0].replace(' with natural motion filter', ' NMF')}")
+                          else f"{who}: mean {short_name(title)}")
     handles = [Line2D([], [], marker="o", linestyle="", color=METHOD_COLOR, markersize=9, label="Mitigation method"),
                Line2D([], [], marker="o", linestyle="", color=NO_MITIGATION_COLOR, markersize=9, label="No mitigation"),
                Line2D([], [], marker="o", linestyle="", color=ORIGINAL_COLOR, markersize=9, label="Original model"),
@@ -564,7 +588,7 @@ def plot_tradeoff_grid(raw, intervals, note_ci, names, columns, metrics, trainin
     if hide_original:
         handles = [h for h in handles if h.get_label() != "Original model"]
     if measure == "mean":
-        handles.append(Line2D([], [], linestyle=(0, (1, 2)), color=MUTED, label="Threshold of the paper"))
+        handles.append(Line2D([], [], linestyle=(0, (1, 2)), color=MUTED, label="Threshold"))
     fig.legend(handles=handles, frameon=False, ncol=len(handles), loc="lower center", fontsize=10.5)
     note = "Better = left (less copying) and up (better quality)."
     if measure == "mean":
@@ -595,8 +619,9 @@ THRESHOLD_FAMILIES = {
 def plot_thresholds(raw, intervals, note_ci, scaled, names, columns, metrics, measure, family, plt):
     """The threshold variants of one family (sail_t3.5, sail_above_t3.5, ... or noise_t0.5, noise_above_t0.5, ...):
     every score against the threshold, one line per method (SAIL, SAIL (above)), with no mitigation and the original
-    model as horizontal lines. Top row: copying of the memorized samples and their combined score; middle row: quality
-    of the memorized and background samples; bottom row: the combined quality score and the legend.
+    model as horizontal lines. Panel after panel: the copying of the memorized samples per metric and their combined
+    score (without Seq-SSCD-K), the quality of the memorized and background samples, the combined quality score; the
+    legend in the last cell.
     None if there are no threshold variants of this family among the methods."""
     from matplotlib.lines import Line2D
     members, xlabel, heading = THRESHOLD_FAMILIES[family]
@@ -607,11 +632,11 @@ def plot_thresholds(raw, intervals, note_ci, scaled, names, columns, metrics, me
             variants.setdefault(variant[0], []).append((variant[1], i))
     if not variants:
         return None
-    k = metrics[1][0].split("_")[1]
     a, b = scaled[measure].shape[1] - 2, scaled[measure].shape[1] - 1
     what = "% above the threshold" if measure == "threshold" else "mean score"
     panels = ([(f"{column}_{measure}", f"{title}: {what}", "lower = less copying") for column, title, _ in metrics]
-              + [(a, "Memorization removed (combined)", "1 = as the original model"),
+              + [(a, "Memorization removed (combined)",
+                  "1 = as the original model" + ("; without Seq-SSCD" if not all(in_combined(c) for c, _, _ in metrics) else "")),
                  ("viclip_memorized", "Caption match (ViCLIP), duplicated", "higher is better"),
                  ("fvd_memorized", "Realism (FVD), duplicated", "lower is better"),
                  ("viclip_background", "Caption match (ViCLIP), background", "higher is better"),
@@ -652,8 +677,8 @@ def plot_thresholds(raw, intervals, note_ci, scaled, names, columns, metrics, me
 
 
 def plot_summary(scaled, names, measure, plt):
-    """Each method as one point: memorization removed (mean of the three memorization axes) against quality kept (mean
-    of the four quality axes). The goal is the top right: (1, 1)."""
+    """Each method as one point: memorization removed (mean of the GSSCD, OFS and OFS NMF axes, not Seq-SSCD-K) against
+    quality kept (mean of the four quality axes). The goal is the top right: (1, 1)."""
     point = scaled
     a, b = point.shape[1] - 2, point.shape[1] - 1
     fig, ax = plt.subplots(figsize=(9.5, 7))
@@ -664,7 +689,7 @@ def plot_summary(scaled, names, measure, plt):
         ax.scatter(point[i, a], point[i, b], s=95, color=color_of(name), edgecolors="white", linewidths=1.5,
                    zorder=4 if name in REFERENCES else 3)
     ax.margins(0.12)
-    ax.set_xlabel("Memorization removed (mean of GSSCD, OFS, OFS NMF axes)\n0 = as without mitigation, 1 = as the original model")
+    ax.set_xlabel("Memorization removed (mean of the GSSCD, OFS, OFS NMF axes; not Seq-SSCD)\n0 = as without mitigation, 1 = as the original model")
     ax.set_ylabel("Quality kept (mean of the 4 quality axes)\n1 = as without mitigation")
     ax.set_title(f"Memorization: {MEASURES[measure]}", loc="left")
     fig.tight_layout()
@@ -678,7 +703,8 @@ def plot_content_vs_motion(raw, intervals, note_ci, names, columns, metrics, mea
     interval."""
     point = raw
     bars = []
-    content, motions = metrics[0], metrics[1:]
+    content = metrics[0]  # GSSCD
+    motions = [m for m in metrics if m[0].startswith("ofs_")]
     kx = columns.index(f"{content[0]}_{measure}")
     normal = names.index("normal")
     fig, axes = plt.subplots(1, len(motions), figsize=(7.2 * len(motions), 6.4), squeeze=False)
@@ -759,7 +785,9 @@ def plot_scorecard(raw, scaled, names, columns, metrics, labels, measure, plt):
     bar.set_label("Scaled score (darker = better; above 1 shown as 1)")
     bar.outline.set_visible(False)
     fig.text(0.01, 0.005, f"Memorization: {MEASURES[measure]}. Large number: scaled score (memorization: 0 = as without "
-             "mitigation, 1 = as the original model; quality: fraction kept). Small number: the raw value.",
+             "mitigation, 1 = as the original model; quality: fraction kept). Small number: the raw value."
+             + ("" if all(in_combined(c) for c, _, _ in metrics) else
+                " Memorization removed: mean of the GSSCD and OFS columns, without Seq-SSCD."),
              fontsize=9.5, color=MUTED)
     fig.tight_layout(rect=(0, 0.04, 1, 1))
     return fig
@@ -773,7 +801,7 @@ def run(args):
     plt = pyplot()
     rows, training, reference, roles, fvd_videos = load_rows(args)
     names = list(rows)
-    metrics = memorization_metrics(rows["normal"][0], args)
+    metrics = memorization_metrics([row[0] for row in rows.values()], args)
     columns = raw_columns(metrics)
     methods = [n for n in names if n not in REFERENCES]
     if args.overlay is None:  # with --methods: all of them; without: DEFAULT_OVERLAY
@@ -812,8 +840,10 @@ def run(args):
         print(table.round(2).to_string())
 
     training_raw = summary[(summary["name"] == "training") & (summary["measure"] == "threshold")].set_index("axis")["raw"]
-    k = metrics[1][0].split("_")[1]
-    labels = ["Content\n(GSSCD)", f"Motion\n(OFS-{k})", f"Motion, filtered\n(OFS-{k} NMF)"] + [l for _, l in QUALITY]
+    kind = {"gsscd": "Content", "ofs": "Motion"}
+    labels = [(f"Content, {short_name(title).split('-')[-1]} frames" if column.startswith("seq_sscd_")
+               else "Motion, filtered" if column.endswith("_nmf") else kind[column.split("_")[0]]) + f"\n({short_name(title)})"
+              for column, title, _ in metrics] + [l for _, l in QUALITY]
     figures = {}
     for measure in MEASURES:
         s = scaled[measure]
@@ -866,6 +896,8 @@ def main():
                         help="methods drawn together on one spider plot, any number: a list, 'all', or '' for none "
                              f"(default: all of --methods if given, else {DEFAULT_OVERLAY})")
     parser.add_argument("--gsscd-threshold", type=float, default=0.4, help="GSSCD from which a sample counts as copied")
+    parser.add_argument("--seq-threshold", type=float, default=SEQ_THRESHOLD,
+                        help="Seq-SSCD-K from which a sample counts as copied (ours; 0.36 is for K = 4)")
     parser.add_argument("--ofs-threshold", type=float, default=0.5, help="OFS-k above which motion counts as copied")
     parser.add_argument("--confidence", type=confidence_level, default=0.95,
                         help="level of the confidence intervals of the means in the _mean trade-off and content-vs-motion "

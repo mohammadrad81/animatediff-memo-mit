@@ -1185,16 +1185,43 @@ python memorization_eval.py metrics          # once all the videos are generated
 `--model` comes before `batch`. **Generate at 256×256**, the size it was fine-tuned at: at the default 512×512 the memorized
 videos may not come back. Generation can be stopped and started again; videos that exist are skipped.
 
-Both metrics are from Chen et al., [*Investigating Memorization in Video Diffusion Models*](https://arxiv.org/abs/2410.21669).
-Every generated video is compared with **the exact 16-frame clip it was fine-tuned on** (center crop, every 4th frame):
+GSSCD and OFS-k are from Chen et al., [*Investigating Memorization in Video Diffusion Models*](https://arxiv.org/abs/2410.21669);
+Seq-SSCD-K is ours (below). Every generated video is compared with **the exact 16-frame clip it was fine-tuned on** (center
+crop, every 4th frame):
 
 | metric | measures | how | memorized when |
 |---|---|---|---|
 | **GSSCD** | content | largest SSCD cosine similarity over all pairs of (generated frame, training frame) | ≥ 0.4 |
+| **Seq-SSCD-K** (ours) | content | best mean SSCD cosine similarity over `K` consecutive frames of both videos, over all alignments of the two windows | ≥ 0.36 (K = 4) |
 | **OFS-k** | motion | RAFT optical flow between consecutive frames, cosine similarity per pixel averaged over the frame, then the best average over `k` consecutive flows, over all alignments of the two videos | > 0.5 |
 
 `--k` is 3 by default, the paper's best value. OFS-k is written twice, as `ofs_3` and `ofs_3_nmf`, because the paper reports it
 without and with its natural motion filter, which ignores static frames and camera panning.
+
+**Seq-SSCD-K.** With V1 the generated video, V2 the training clip and V1_i the i-th frame of V1:
+
+```
+Seq-SSCD-K = max over i, j of  (1/K) · Σ_{r=0}^{K-1} SSCD(V1_{i+r}, V2_{j+r})
+```
+
+Both windows move forward together, one frame at a time (with 16 frames and K = 4: 13 × 13 alignments). K = 1 is GSSCD, and
+Seq-SSCD-K is never above GSSCD: a single frame that looks like the training clip (a first frame, a still shot) is not enough,
+the content has to match over K frames in a row. It is OFS-k's average over diagonal windows, on the SSCD similarities instead
+of the flow similarities, and it is computed from the same frame-by-frame SSCD matrix as GSSCD (no extra model). `--seq-k`
+sets K (default 4); the column is named after it (`seq_sscd_4`), and the figures find it by that name.
+
+The threshold, 0.36 for K = 4 (`--seq-threshold`), is from `outputs/seq_sscd_threshold_study` (2026-12-16). Every generated
+video (no mitigation, fine-tuned and original model, both runs) was scored against the training clips of all the *other*
+samples, pairs that cannot be copies (159,600 at 256, 359,400 at 512). GSSCD ≥ 0.4 is 7.2 (256) and 7.6 (512) standard
+deviations above the mean of those unrelated pairs; the same distance for Seq-SSCD-4 is 0.354 and 0.361. At 0.36 as many
+unrelated pairs pass as with GSSCD ≥ 0.4 (2 at 256, 0 at 512). The fine-tuned models' duplicated samples above it: 123 of 200
+(GSSCD: 123) at 256, 49 of 300 (GSSCD: 48) at 512; background 0 in both; the original model 0 in both. A copied video usually
+copies all its frames: for the duplicated samples with GSSCD ≥ 0.4, the median ratio Seq-SSCD-4 / GSSCD is 0.97–0.98. Other
+choices: 0.28 is the lowest threshold where the unrelated pairs stay near zero (6 and 12 pass), with 133 and 72 duplicated
+samples above it, but also one original-model video in each run and one background sample at 256; 0.4, GSSCD's own value, is stricter (116 and 43). A larger K lowers
+every score, so give `--seq-threshold` with another `--seq-k` (the study has K = 1 to 8: `grid_256.csv`, `grid_512.csv`;
+scripts `seq_extract.py`, `seq_grid.py`). Tables measured before 2026-12-16 have no `seq_sscd_4`: run `metrics` again;
+until then the figures draw only GSSCD and OFS for them.
 
 **Choices that are not from the paper.** The paper (Sec. 2.2.3) describes the filter, a mean flow length and an entropy of the
 flow directions, each below "a threshold", but gives neither threshold, nor the bins of the histogram, nor how the filter
@@ -1217,8 +1244,8 @@ It writes, in `outputs/finetune_eval/`:
 
 | file | content |
 |---|---|
-| `metrics.csv` | one row per video: `videoid, role, copies, caption, gsscd, ofs_3, ofs_3_nmf`, and whether each counts as memorized |
-| `summary_role.csv` | memorized against background: mean, median and share of memorized videos for each metric |
+| `metrics.csv` | one row per video: `videoid, role, copies, caption, gsscd, seq_sscd_4, ofs_3, ofs_3_nmf`, and whether each counts as memorized |
+| `summary_role.csv` | memorized against background: mean, median and share of memorized videos for each metric (`seq_sscd_mean`, ... for Seq-SSCD-K) |
 | `summary_copies.csv` | the same for each number of copies: both metrics should grow with the copies |
 
 `ofs_nmf_videos` in the summaries is the number of videos with a window left after the filter; the others have an empty
@@ -1236,12 +1263,16 @@ are called *duplicated samples* in every figure (`memorization_eval.py`, `method
 `compare_summary.csv`, `mitigation_summary.csv` and `quality_summary.csv` change (`All duplicated`, `Duplicated samples`).
 In `content_vs_motion`, the counts per area are `D` (duplicated) and `B` (background).
 
+Every figure has one panel per metric: GSSCD, Seq-SSCD-K, OFS-k and OFS-k NMF (three if the table has no Seq-SSCD-K).
+The dashed line is the threshold of each panel: the paper's for GSSCD (≥ 0.4) and OFS (> 0.5), ours for Seq-SSCD-K (≥ 0.36).
+`compare` and `mitigation` draw Seq-SSCD-K only if every table they read has it.
+
 | figure | shows |
 |---|---|
 | `distributions` | how the scores of the memorized and background videos are spread; the box in each panel: how many of each role are above the threshold, of all videos (a video without an NMF score counts as not above, as in `summary_role.csv`) |
 | `score_vs_copies` | every memorized video against its number of copies, the trend, and the background median |
 | `share_memorized` | the share of videos above the threshold: the background, then groups of copies |
-| `content_vs_motion` | GSSCD against OFS-k for every video, with how many videos fall on each side of the two thresholds |
+| `content_vs_motion` | GSSCD against OFS-k for every video, with how many videos fall on each side of the two thresholds (not Seq-SSCD-K) |
 
 **6. The same for the original model, and the comparison.** The original AnimateDiff never saw the duplicates, so it shows
 what the scores are without the fine-tuning. Use the **same `prompts.csv`**: both models then generate each caption from
@@ -1279,7 +1310,7 @@ orange background):
 | `compare_score_vs_copies` | the mean score against the copies for both models; the background is the diamond at 1 copy |
 | `compare_paired` | every video: its original score (x) against its fine-tuned score (y); above the diagonal = the fine-tuning brought it closer to its training clip |
 | `compare_distributions` | the scores of both models, memorized samples on top, background below; the box in each panel: how many videos of each model are above the threshold |
-| `compare_bins_gsscd`, `compare_bins_ofs_3`, `compare_bins_ofs_3_nmf` | does more duplication give more memorization? One figure per metric: the scores per bin of copies (`--bins`, default 10: 2–6, 7–11, ..., 47–51), original box (gray, left) next to fine-tuned box (colored, right), every video as a dot |
+| `compare_bins_gsscd`, `compare_bins_seq_sscd_4`, `compare_bins_ofs_3`, `compare_bins_ofs_3_nmf` | does more duplication give more memorization? One figure per metric: the scores per bin of copies (`--bins`, default 10: 2–6, 7–11, ..., 47–51), original box (gray, left) next to fine-tuned box (colored, right), every video as a dot |
 | `paired_metrics.csv` | one row per video with the scores of both models (`gsscd_original`, `gsscd_finetuned`, ...) |
 | `compare_bins.csv` | the numbers of the `compare_bins_*` figures: per bin and metric, both models' videos with a score, mean, median and % above the threshold (of all the videos of the bin: with the filter, a video with no window left counts as not memorized, as in the share figures) |
 | `compare_summary.csv` | per group and metric: both means, the mean change, both shares above the threshold, how many twins went up, and the Wilcoxon signed-rank p-value of the change (is it larger than chance?). With several sources (second fine-tuning), also every role per source as a group of its own (`Background · UCF-101`, `All duplicated · OpenVid-1k`, ...) |
@@ -1334,7 +1365,7 @@ original model, which never saw the duplicates.
 | file | shows |
 |---|---|
 | `mitigation_share_memorized` | for every method, the share of the memorized samples (blue) and background samples (orange) above the threshold, one panel per metric |
-| `mitigation_score_vs_copies` | one panel per method and metric (GSSCD, OFS-k): the mean score against the copies with the method (blue), without mitigation (dark gray) and from the original model (light gray). The lower the blue line under the dark gray one, the more the method reduces the copying |
+| `mitigation_score_vs_copies` | one panel per method and metric (GSSCD, Seq-SSCD-K, OFS-k): the mean score against the copies with the method (blue), without mitigation (dark gray) and from the original model (light gray). The lower the blue line under the dark gray one, the more the method reduces the copying |
 | `mitigation_summary.csv` | per method, group and metric: the mean, the share above the threshold, the mean change against no mitigation and its Wilcoxon p-value (same caption and seed, so each video is compared with its own twin), `memorized_without_mitigation` (how many videos of the group are above the threshold without mitigation) and `still_memorized` (how many of those stay above it with the method). With several sources (second fine-tuning), also every role per source (`All duplicated · UCF-101`, ...) |
 
 **Running one method again with other settings** (example: `soften` with `-T 1.2` instead of 2). The other methods and
@@ -1463,7 +1494,7 @@ python memorization_eval.py mitigation --save-to outputs/finetune_mitigation_sai
 When the methods include threshold variants, `method_comparison.py` also draws `thresholds_sail_threshold` and
 `thresholds_sail_mean` (`thresholds_noise_*` for the noise targets below): every score against `T`, one line for SAIL and one for SAIL (above), with no mitigation (solid) and
 the original model (dashed) as horizontal lines. Top row: the copying of the memorized samples (GSSCD, OFS-3, OFS-3 NMF)
-and memorization removed; middle row: ViCLIP and FVD of the memorized and of the background samples; bottom: quality
+and memorization removed (with Seq-SSCD-4, the panels shift by one: its panel comes after GSSCD); middle row: ViCLIP and FVD of the memorized and of the background samples; bottom: quality
 kept. A good threshold copies little while its quality is still near no mitigation. The other figures show every
 threshold as one method ("SAIL, T = 3.7").
 
@@ -1595,25 +1626,28 @@ always drawn as references. Every figure and `tradeoff_summary.csv` then contain
 spider plot shows all of them unless `--overlay` says otherwise. The maxima of the spider plots are taken over the rows
 shown, so they can change with `--methods`.
 
-**The seven axes, all scaled so that higher is better:**
+**The axes, all scaled so that higher is better** (seven; eight when the metrics tables have Seq-SSCD-K):
 
 | axis | samples | scaled as | 0 | 1 |
 |---|---|---|---|---|
-| Content (GSSCD), Motion (OFS-3), Motion, filtered (OFS-3 NMF) | memorized | (no mitigation − method) / (no mitigation − original model) | copies as much as without mitigation | copies as little as the original model |
+| Content (GSSCD), Content, 4 frames (Seq-SSCD-4), Motion (OFS-3), Motion, filtered (OFS-3 NMF) | memorized | (no mitigation − method) / (no mitigation − original model) | copies as much as without mitigation | copies as little as the original model |
 | Caption match (ViCLIP) | memorized, background | method / no mitigation | — | no quality lost |
 | Realism (FVD) | memorized, background | no mitigation / method (FVD is lower-is-better) | — | no quality lost |
 
 The memorization axes are measured against the original model, not against 0, because raw OFS-3 has a high floor: even
 the original model, which never saw the duplicates, has 48% of the memorized samples above 0.5. The background axes
-show the side effects. Two combined scores sum it up: **memorization removed** (mean of the three memorization axes)
-and **quality kept** (mean of the four quality axes). A memorization axis above 1 means less copying than the original
+show the side effects. Two combined scores sum it up: **memorization removed** (mean of the GSSCD, OFS-3 and OFS-3 NMF
+axes) and **quality kept** (mean of the four quality axes). Seq-SSCD-4 is an axis of its own in every figure and in
+`tradeoff_summary.csv`, but not part of memorization removed: with it, content would count twice against motion, and
+the combined scores would no longer compare with those made before it was added (they are unchanged by it). It is drawn
+only when every metrics table read (no mitigation, every method, the original model) has it. A memorization axis above 1 means less copying than the original
 model, which usually means the video lost its content (SAIL's mean GSSCD is 0.07, the original model's 0.14). The
 original model is the memorization reference only: its FVD is worse than no mitigation's, since it was never trained on
 WebVid, so for quality the real training clips are the reference.
 
 **Two measures of memorization.** Every figure is drawn twice:
 - `*_threshold`: the percentage of the memorized samples (200 in the first run, 300 in the second) above the paper's
-  threshold (GSSCD ≥ 0.4, OFS > 0.5; a video with no filtered window counts as not above), e.g. no mitigation 61.5% for
+  threshold (GSSCD ≥ 0.4, Seq-SSCD-4 ≥ 0.36, OFS > 0.5; a video with no filtered window counts as not above), e.g. no mitigation 61.5% for
   GSSCD in the first run;
 - `*_mean`: the mean score of the memorized samples (the filtered OFS over the videos that have a window), e.g. no
   mitigation 0.516 for GSSCD in the first run.
@@ -1633,8 +1667,8 @@ same noise, two methods can differ significantly even when their intervals overl
 and the methods crowd into a thin band; without it the axes zoom in on them. It is still the reference of the
 memorization-removed scores, so `tradeoff_summary.csv` and the other figures do not change.
 
-**The spider plots do not use the scaled axes above.** They show five metrics of the memorized samples with their own
-meaning and direction: mean ViCLIP (higher is better), GSSCD, OFS-3 and OFS-3 NMF (mean score, or the fraction above
+**The spider plots do not use the scaled axes above.** They show five (six with Seq-SSCD-4) metrics of the memorized samples with their
+own meaning and direction: mean ViCLIP (higher is better), GSSCD, Seq-SSCD-4, OFS-3 and OFS-3 NMF (mean score, or the fraction above
 the threshold; lower = less copying) and FVD divided by the largest FVD of all the rows (lower is better). Each is drawn
 in two versions: `_raw`, the values as they are (only FVD divided by its maximum, so that it fits the 0–1 range of the
 others), and `_max`, every axis divided by its maximum over all the rows (the methods, no mitigation and the original
@@ -1653,8 +1687,8 @@ PNG and PDF:
 |---|---|
 | `radar_<measure>_<raw\|max>` | one spider plot per method (blue) over no mitigation (dark gray) and the original model (dashed) |
 | `radar_overlay_<measure>_<raw\|max>` | several methods on one spider plot, with no mitigation and the original model: `--overlay` takes any number of methods (a list, `all`, or `''` for none; default `guard,noise,noise_above,sail,sail_above`). A method and its variants (`noise`, `noise_above`; any `<method>_<suffix>`) share one color, the variants dashed or dotted with hollow markers; after eight families the colors repeat with another marker shape |
-| `tradeoff_<measure>` | memorization (x: GSSCD, OFS-3, OFS-3 NMF) against the quality of the memorized samples (y: ViCLIP, FVD with its axis flipped so that up is always better), raw values, one point per method; dashed = real training clips, dotted (`_mean`) = the paper's threshold. In `_mean`, every mean has its confidence interval as bars (GSSCD, OFS and ViCLIP; FVD is not a mean, so it has none) |
-| `tradeoff_copied_mean` | as `tradeoff_mean`, but every column only over the memorized samples that no mitigation copies on its metric (column GSSCD: those with GSSCD ≥ 0.4 without mitigation; OFS-3: OFS-3 > 0.5; OFS-3 NMF: OFS-3 NMF > 0.5), the n in each title. Not every duplicated sample is memorized, and the others have nothing for a method to remove; this shows what happens to the ones that are. Every point (methods, no mitigation, original model), its confidence intervals and the real training clips are over the same samples, so each column has its own n and the columns are not of the same videos |
+| `tradeoff_<measure>` | memorization (x: GSSCD, Seq-SSCD-4, OFS-3, OFS-3 NMF) against the quality of the memorized samples (y: ViCLIP, FVD with its axis flipped so that up is always better), raw values, one point per method; dashed = real training clips, dotted (`_mean`) = the threshold. In `_mean`, every mean has its confidence interval as bars (GSSCD, OFS and ViCLIP; FVD is not a mean, so it has none) |
+| `tradeoff_copied_mean` | as `tradeoff_mean`, but every column only over the memorized samples that no mitigation copies on its metric (column GSSCD: those with GSSCD ≥ 0.4 without mitigation; Seq-SSCD-4: Seq-SSCD-4 ≥ 0.36; OFS-3: OFS-3 > 0.5; OFS-3 NMF: OFS-3 NMF > 0.5), the n in each title. Not every duplicated sample is memorized, and the others have nothing for a method to remove; this shows what happens to the ones that are. Every point (methods, no mitigation, original model), its confidence intervals and the real training clips are over the same samples, so each column has its own n and the columns are not of the same videos |
 | `summary_<measure>` | one point per method: memorization removed (x) against quality kept (y); the goal is (1, 1) |
 | `content_vs_motion_<measure>` | GSSCD (x) against OFS-3 and OFS-3 NMF (y), with an arrow from no mitigation to every method: does it remove content copying, motion copying, or both? In `_mean`, both means of every point have their confidence interval as bars |
 | `scorecard_<measure>` | every method and axis as a cell: the scaled score (color, large number, darker = better) and the raw value (small number), with the two combined scores at the right |
@@ -1996,7 +2030,7 @@ saves in its `--out` folder:
 | `i3d.py` | the I3D network (Inception-I3D, RGB), for the Kinetics-400 weights of DeepMind's model converted to PyTorch |
 | `finetune.py` | artificial memorization (section 10): unpacks OpenVid-1k and UCF-101, chooses the samples and the FVD reference, captions the UCF-101 clips, assigns the copies, encodes the videos once with the VAE (`latents`, for 512×512), and fine-tunes the UNet (CLIP and the VAE stay frozen) |
 | `video_sources.py` | the three video sources of section 10 (WebVid-10M, OpenVid-1k, UCF-101): how their videos are named and where their files are, UCF-101's action types and official split |
-| `memorization_eval.py` | measures the artificial memorization (section 10): the captions of the memorized samples and as many background samples, then GSSCD and OFS-k of the generated videos, figures of the results, the comparison with the original model, and the comparison of the mitigation methods |
+| `memorization_eval.py` | measures the artificial memorization (section 10): the captions of the memorized samples and as many background samples, then GSSCD, Seq-SSCD-K and OFS-k of the generated videos, figures of the results, the comparison with the original model, and the comparison of the mitigation methods |
 | `quality_eval.py` | video quality of the same videos (section 10, step 8): FVD against real WebVid clips and ViCLIP similarity to the caption, for no mitigation, each mitigation method and the original model |
 | `method_comparison.py` | all the methods on memorization and quality together (section 10, step 9): spider plots, trade-off plots, a summary scatter, content against motion, and a scorecard |
 | `loss_histogram.py` | histograms of the starting loss of noise and SAIL, memorized against background, and GSSCD / OFS-3 / OFS-3 NMF against that loss (section 10, step 7) |
