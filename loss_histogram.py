@@ -6,8 +6,10 @@
 The starting loss of a video is the loss of its normal initial noise (seed of `main.py batch`) before any optimizer
 step, read from the JSON logs that `main.py batch` writes next to every noise / SAIL video (<out>/<experiment>/<index>.json):
   - noise: ||eps_cond - eps_null|| per frame;
-  - SAIL:  ||eps~(x + d)|| + alpha ||x|| per frame.
-A video is changed only if this loss is above the threshold (noise: --target, SAIL: --sail-thres), so the histograms show
+  - SAIL:  ||eps~(x + d)|| + alpha ||x|| per frame;
+  - SAIL (paper loss), sail_diff: ||eps~(x + d) - eps~(x)|| + alpha ||x|| per frame.
+A video is changed only if this loss is above the threshold (noise: --target, SAIL: --sail-thres, sail_diff:
+--sail-diff-thres), so the histograms show
 which threshold leaves which videos alone. The double plots put the memorization of the video made without mitigation
 (GSSCD, OFS-k, OFS-k NMF from <out>/metrics.csv) under the histogram, against the same loss. The starting loss does not depend on the threshold or on the update rule, so any
 folder of the family has it (noise, noise_above, noise_t0.5, ...; sail, sail_above, sail_t3.7, ...): the one with the
@@ -36,6 +38,7 @@ from memorization_eval import (BACKGROUND_COLOR, MEMORIZED_COLOR, MUTED, pyplot,
 FAMILIES = {
     "noise": (("noise", "noise_above"), "Noise", "||eps_cond - eps_null|| at the start"),
     "sail": (("sail", "sail_above"), "SAIL", "||eps~(x + d)|| + alpha ||x|| at the start"),
+    "sail_diff": (("sail_diff", "sail_diff_above"), "SAIL (paper loss)", "||eps~(x + d) - eps~(x)|| + alpha ||x|| at the start"),
 }
 ROLES = [("memorized", "Duplicated", MEMORIZED_COLOR), ("background", "Background", BACKGROUND_COLOR)]
 REDUCE = {"max": "highest frame", "mean": "mean over the frames"}
@@ -110,7 +113,7 @@ def families_of(table):
 
 
 def add_note(fig, reduce, extra=""):
-    fig.text(0.01, -0.01, NOTE + (" (both methods compare it with the highest frame)." if reduce == "max" else ".")
+    fig.text(0.01, -0.01, NOTE + (" (every method compares it with the highest frame)." if reduce == "max" else ".")
              + extra, fontsize=9.5, color=MUTED, va="top")
 
 
@@ -211,7 +214,7 @@ def main():
         for role, label, _ in ROLES:
             v = table.loc[table["role"] == role, family].dropna()
             if len(v):
-                print(f"  {family:5s} {label.lower():10s} " + "  ".join(f"{q:.3f}" for q in v.quantile([0, .1, .25, .5, .75, .9, 1])))
+                print(f"  {family:9s} {label.lower():10s} " + "  ".join(f"{q:.3f}" for q in v.quantile([0, .1, .25, .5, .75, .9, 1])))
     above = above_table(table, thresholds)
     if len(above):
         print(f"\nVideos above each threshold (= changed by the method):\n{above.to_string(index=False)}")

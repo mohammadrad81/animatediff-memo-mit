@@ -97,6 +97,10 @@ def sail_args(p):
     p.add_argument("--sail-alpha", type=float, default=0.05, help="weight of the Gaussian term alpha*||x|| (SD v1: 0.05)")
     p.add_argument("--sail-steps", type=int, default=10, help="Adam steps per initial noise (official code: 10)")
     p.add_argument("--sail-rounds", type=int, default=3, help="initial noises to try (seed, seed+1, ...)")
+    p.add_argument("--sail-diff-thres", type=float, default=None,
+                   help="sail_diff (the paper's finite difference): stop when every frame has ||eps~(x + d) - eps~(x)|| + "
+                        "alpha*||x|| <= this (default: alpha*sqrt(latent size per frame) + 0.5, i.e. 6.9 at 512x512, 3.7 at "
+                        "256x256, see README); --sail-lr, --sail-alpha, --sail-steps and --sail-rounds are shared with sail")
 
 
 def schedule_arg(p):
@@ -110,6 +114,11 @@ def soften_layers(args, unet):
         raise SystemExit(f"no attention layer matches --kinds {args.kinds} --layers {args.layers}")
     print(f"softening {len(layers)} layers with T = {args.temperature}: " + ", ".join(short(n) for n in layers))
     return layers
+
+
+# SAIL and its variants: which loss (sampler.sail). sail: ||eps~(x + d)|| + alpha ||x|| (official code);
+# sail_diff: ||eps~(x + d) - eps~(x)|| + alpha ||x|| (the paper's finite difference, plain norms).
+SAIL_EXPERIMENTS = {"sail": "code", "sail_above": "code", "sail_diff": "diff", "sail_diff_above": "diff"}
 
 
 # GUARD and its variants: how the frames of a video enter the spike detector (attention.Processor.attenuated).
@@ -130,8 +139,10 @@ def experiment(name, args, unet, soft_layers=()):
     # noise / sail: every optimizer step changes all frames (or the --update-frames of the single commands);
     # noise_above / sail_above: only the frames still above the target / threshold
     update = "above" if name.endswith("_above") else getattr(args, "update_frames", "all")
-    if name in ("sail", "sail_above"):  # only the initial noise changes
-        return Controller(num_streams=2, sail=True, sail_thres=args.sail_thres, sail_lr=args.sail_lr,
+    if name in SAIL_EXPERIMENTS:  # only the initial noise changes
+        loss = SAIL_EXPERIMENTS[name]  # sail: the official code's loss; sail_diff: the paper's finite difference
+        return Controller(num_streams=2, sail=True, sail_loss=loss,
+                          sail_thres=args.sail_diff_thres if loss == "diff" else args.sail_thres, sail_lr=args.sail_lr,
                           sail_alpha=args.sail_alpha, sail_steps=args.sail_steps, sail_rounds=args.sail_rounds,
                           update_frames=update), 0.0
     if name in ("noise", "noise_above"):  # only the initial noise changes (and CFG may start later)
@@ -227,13 +238,13 @@ def run_sail(args, pipe):
         install(pipe.unet, plain)
         baseline = sample(pipe, args.prompt, plain, *common)
         save_gif(baseline, os.path.join(args.out, "baseline.gif"), args.fps)
-    ctrl, _ = experiment("sail", args, pipe.unet)
+    ctrl, _ = experiment("sail_diff" if args.sail_loss == "diff" else "sail", args, pipe.unet)
     install(pipe.unet, ctrl)
     frames = sample(pipe, args.prompt, ctrl, *common)
     save_gif(frames, os.path.join(args.out, "sail.gif"), args.fps)
     write_json(os.path.join(args.out, "sail.json"), dict(ctrl.sail_log[0], prompt=args.prompt))
     plot_frame_loss_heatmap(ctrl.sail_log[0], os.path.join(args.out, "sail_frame_loss.png"),
-                            f"SAIL ({args.update_frames} frames): {args.prompt}")
+                            f"SAIL ({args.sail_loss} loss, {args.update_frames} frames): {args.prompt}")
     if args.baseline:  # baseline | SAIL next to each other
         both = [Image.fromarray(np.hstack([a, b])) for a, b in zip(baseline, frames)]
         save_gif(both, os.path.join(args.out, "baseline_vs_sail.gif"), args.fps)
@@ -247,7 +258,8 @@ def write_json(path, data):
     os.replace(tmp, path)
 
 
-FRAMELOSS_VARIANTS = ["noise", "noise_above", "sail", "sail_above"]
+FRAMELOSS_VARIANTS = ["noise", "noise_above", "sail", "sail_above", "sail_diff", "sail_diff_above"]
+FRAMELOSS_DEFAULT = ["noise", "noise_above", "sail", "sail_above"]
 
 
 def plot_frame_loss_logs(named, out):
@@ -393,6 +405,7 @@ EXPERIMENT_SETTINGS = {
     "clip": ["clip_mode", "keep_eot", "mask_ratio"],
     "noise": ["noise_mode", "rho", "gamma", "adj_iters", "lr", "target", "max_iters", "cfg_start"],
     "sail": ["sail_thres", "sail_lr", "sail_alpha", "sail_steps", "sail_rounds"],
+    "sail_diff": ["sail_diff_thres", "sail_lr", "sail_alpha", "sail_steps", "sail_rounds"],
 }
 # GUARD with the spikes found on the max over the frames of a video: attenuated in all its frames / in the peak frame
 EXPERIMENT_SETTINGS["guard_framemax"] = EXPERIMENT_SETTINGS["guard"]
@@ -400,13 +413,16 @@ EXPERIMENT_SETTINGS["guard_framepeak"] = EXPERIMENT_SETTINGS["guard"]
 # the same methods, but each optimizer step changes only the frames above the target / threshold
 EXPERIMENT_SETTINGS["noise_above"] = EXPERIMENT_SETTINGS["noise"]
 EXPERIMENT_SETTINGS["sail_above"] = EXPERIMENT_SETTINGS["sail"]
+EXPERIMENT_SETTINGS["sail_diff_above"] = EXPERIMENT_SETTINGS["sail_diff"]
 EXPERIMENTS = list(EXPERIMENT_SETTINGS)
-# Threshold variants: sail_t3.7 / sail_above_t3.7 are sail / sail_above with --sail-thres 3.7, noise_t0.5 /
+# Threshold variants: sail_t3.7 / sail_above_t3.7 are sail / sail_above with --sail-thres 3.7 (sail_diff_t<T> /
+# sail_diff_above_t<T>: with --sail-diff-thres T), noise_t0.5 /
 # noise_above_t0.5 are noise / noise_above with --target 0.5, each in its own folder (<out>/sail_t3.7/), so that several
 # thresholds can be compared on the same captions. The same rule is in memorization_eval.py (THRESHOLD_VARIANT), which
 # measures them.
-THRESHOLD_VARIANT = re.compile(r"^(noise|noise_above|sail|sail_above)_t(\d+(?:\.\d+)?)$")
-THRESHOLD_ARG = {"noise": "target", "noise_above": "target", "sail": "sail_thres", "sail_above": "sail_thres"}
+THRESHOLD_VARIANT = re.compile(r"^(noise|noise_above|sail|sail_above|sail_diff|sail_diff_above)_t(\d+(?:\.\d+)?)$")
+THRESHOLD_ARG = {"noise": "target", "noise_above": "target", "sail": "sail_thres", "sail_above": "sail_thres",
+                 "sail_diff": "sail_diff_thres", "sail_diff_above": "sail_diff_thres"}
 
 
 def split_experiment(name, args):
@@ -494,7 +510,8 @@ def run_batch(args, pipe):
     bases = {e: split_experiment(e, args)[0] for e in experiments}
     if not set(bases.values()) <= set(EXPERIMENTS):
         raise SystemExit(f"--experiments must be a list of {','.join(EXPERIMENTS)}, or of noise_t<target>, "
-                         f"noise_above_t<target>, sail_t<threshold>, sail_above_t<threshold>")
+                         f"noise_above_t<target>, sail_t<threshold>, sail_above_t<threshold>, sail_diff_t<threshold>, "
+                         f"sail_diff_above_t<threshold>")
 
     needs_target = [e for e, base in bases.items() if base == "noise_above" or (base == "noise" and e != base)]
     if needs_target and args.noise_mode != "sample":
@@ -562,12 +579,13 @@ def main():
     video_args(b, "outputs/batch", prompt=False)
     b.add_argument("--csv", required=True, help="CSV file with the columns 'index' and 'caption'")
     b.add_argument("--experiments", default="normal,guard,soften,clip,noise,sail",
-                   help="any of normal,guard,soften,clip,noise,sail,guard_framemax,guard_framepeak,noise_above,sail_above "
-                        "(guard_framemax / guard_framepeak: GUARD's spikes found on the max over the frames, attenuated "
+                   help="any of normal,guard,soften,clip,noise,sail,guard_framemax,guard_framepeak,noise_above,sail_above,"
+                        "sail_diff,sail_diff_above (sail_diff: SAIL with the paper's loss ||eps~(x + d) - eps~(x)|| + alpha ||x||; "
+                        "guard_framemax / guard_framepeak: GUARD's spikes found on the max over the frames, attenuated "
                         "in all frames / only in the frame where the token peaks; _above: each optimizer step changes "
                         "only the frames above the target / threshold; sail_t3.7, sail_above_t3.7: sail / sail_above with "
                         "--sail-thres 3.7, in its own folder <out>/sail_t3.7/; noise_t0.5, noise_above_t0.5: noise / "
-                        "noise_above with --target 0.5)")
+                        "noise_above with --target 0.5; sail_diff_t3.6: sail_diff with --sail-diff-thres 3.6)")
     b.add_argument("--start", type=int, default=0, help="first CSV row to run (0 = first data row)")
     b.add_argument("--end", type=int, default=None, help="stop before this CSV row (default: the end of the sheet)")
     b.add_argument("--batch-size", type=int, default=1, help="prompts generated together in one UNet pass")
@@ -594,6 +612,9 @@ def main():
     sl = sub.add_parser("sail", help="generate a video from sharpness-aware initial noise (SAIL)")
     video_args(sl, "outputs/sail")
     sail_args(sl)
+    sl.add_argument("--sail-loss", choices=["code", "diff"], default="code",
+                    help="code: ||eps~(x + d)|| + alpha ||x|| (official code); diff: ||eps~(x + d) - eps~(x)|| + alpha ||x|| "
+                         "(the paper's finite difference, plain norms; threshold --sail-diff-thres)")
     update_arg(sl)
     sl.add_argument("--baseline", action="store_true", help="also generate the plain AnimateDiff video (same seed)")
 
@@ -602,7 +623,7 @@ def main():
     video_args(fl, "outputs/frameloss")
     noise_args(fl)
     sail_args(fl)
-    fl.add_argument("--variants", default=",".join(FRAMELOSS_VARIANTS), help=f"any of {','.join(FRAMELOSS_VARIANTS)}")
+    fl.add_argument("--variants", default=",".join(FRAMELOSS_DEFAULT), help=f"any of {','.join(FRAMELOSS_VARIANTS)}")
     fl.add_argument("--baseline", action="store_true", help="also generate the plain AnimateDiff video (same seed)")
 
     pf = sub.add_parser("plot-frameloss", help="plot saved per-frame loss logs again (JSON files or folders)")

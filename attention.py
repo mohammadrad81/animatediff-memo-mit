@@ -64,7 +64,7 @@ class Controller:
                  soft_layers=(), temperature=1.0, keep_sot=False, clip_mode=None, mask_eot=True, mask_ratio=0.7,
                  noise_mode=None, rho=50.0, gamma=0.7, adj_iters=2, lr=0.01, target=0.25, max_iters=100,
                  cfg_start=None, ortho=False, sail=False, sail_thres=None, sail_lr=0.05, sail_alpha=0.05,
-                 sail_steps=10, sail_rounds=3, update_frames="all", spike_frames="each"):
+                 sail_steps=10, sail_rounds=3, sail_loss="code", update_frames="all", spike_frames="each"):
         self.num_streams = num_streams          # 2 = CFG, 3 = GUARD (or soften with repulsion)
         self.record = record                    # store attention maps of stream 1
         self.guard_layers = set(guard_layers)   # cross-attn layers where GUARD attenuates spikes
@@ -99,6 +99,7 @@ class Controller:
         self.sail_thres, self.sail_lr = sail_thres, sail_lr  # stop when every frame's loss <= thres (None: auto)
         self.sail_alpha = sail_alpha            # weight of the Gaussian term alpha * ||x||
         self.sail_steps, self.sail_rounds = sail_steps, sail_rounds  # Adam steps per noise; noises to try
+        self.sail_loss = sail_loss              # "code": ||eps~(x + d)|| (official code); "diff": ||eps~(x + d) - eps~(x)||
         self.sail_log = []                      # per video: loss, round, seed, steps, per-frame loss
         # noise (per-sample) and SAIL: "all" = every optimizer step changes all frames, "above" = only the frames
         # whose loss is still above the target / threshold

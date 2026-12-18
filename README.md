@@ -23,13 +23,14 @@ Model: `CompVis/stable-diffusion-v1-4` + motion adapter `guoyww/animatediff-moti
 | `clip` | pad the prompt with `!` instead of `<eot>` and zero `v_eot`, or mask part of the padding embeddings | Kim & No, CVPR 2026 Findings ([code](https://github.com/quasar529/sd-clip-mem)) | the prompt's text embeddings | 1× |
 | `noise` | adjust the initial noise so the prompt pulls weakly at the start (per-sample or batch-wise) | Han et al., NeurIPS 2025 ([code](https://github.com/hygnhan/init_noise_diffusion_memorization)) | the initial noise (and when CFG starts) | +~2 min per video (per-sample) |
 | `sail` | optimize the initial noise towards a less *sharp* conditional density (SAIL) | Jeon, Kim & No, ICML 2025 ([code](https://github.com/Dongjae0324/sharpness_memorization_diffusion)) | the initial noise | +~1–2 min per video |
+| `sail --sail-loss diff` (`sail_diff` in `batch`) | SAIL with the paper's finite difference `‖ε̃(x + d) − ε̃(x)‖` instead of the code's `‖ε̃(x + d)‖` (section 6) | the same paper, Section 5.1 | the initial noise | as `sail` |
 
 Commands:
 - `generate` makes one video from a prompt with plain AnimateDiff (no mitigation, no plots) and saves it as a GIF.
 - `attention` generates a video and plots spatial, cross- and temporal attention for every layer, head, frame and diffusion step, with spikes marked. It also saves the memorization signals.
 - `guard`, `soften`, `clip`, `noise` and `sail` each generate a video with one method, and with `--baseline` also the normal video (same seed) side by side.
 - `frameloss` runs `noise` and `sail` on one prompt, each updating all frames or only the frames above the threshold, and plots every frame's loss at every optimizer step (section 6a); `plot-frameloss` plots saved logs again.
-- `batch` runs any of the experiments on every prompt of a CSV sheet and saves the GIFs (`noise_above` and `sail_above` are the "only frames above the threshold" variants; `guard_framemax` and `guard_framepeak` are GUARD with its spikes found over the frames of a video, section 2).
+- `batch` runs any of the experiments on every prompt of a CSV sheet and saves the GIFs (`noise_above` and `sail_above` are the "only frames above the threshold" variants; `guard_framemax` and `guard_framepeak` are GUARD with its spikes found over the frames of a video, section 2; `sail_diff` and `sail_diff_above` are SAIL with the paper's loss, section 6).
 - `compare` overlays the memorization signals of several `attention` runs.
 
 Each method's section below explains it, how it was adapted from images to video, and where the code
@@ -532,7 +533,7 @@ Output in `outputs/sail/`:
 
 | | paper (Algorithm 2) | official code (used here) |
 |---|---|---|
-| loss | `‖s̃(x + δ s̃) − s̃(x)‖² + α‖x‖²` (scores) | `‖ε̃(x + ε̃/‖ε̃‖)‖ + α‖x‖` (noise predictions, no difference, not squared) |
+| loss | `‖s̃(x + δ s̃) − s̃(x)‖² + α‖x‖²` (scores; `sail_diff` uses this difference with plain norms, below) | `‖ε̃(x + ε̃/‖ε̃‖)‖ + α‖x‖` (noise predictions, no difference, not squared) |
 | optimizer | gradient step | Adam, lr 0.05, at most 10 steps, then a new seed |
 | candidates | one `x_T` | 8 noises optimized together, the first ones under the threshold are used |
 
@@ -573,6 +574,53 @@ at the current `x`, as the paper's algorithm describes. The gradient includes th
   `α‖x‖` rewards a smaller norm.
 - **What the video looked like:** the memorized Daredevil figure was gone, but the video became a flat, low-detail
   red and blue scene. A smaller noise norm tends to give smoother images, so check quality against `noise`.
+
+**SAIL with the paper's loss** (`sail --sail-loss diff`; `sail_diff`, `sail_diff_above` in `batch`). The same method
+with the sharpness term of the paper's finite difference: the guidance *change* along the step rather than the guidance
+after it. Plain (not squared) norms, as in the code; everything else is as in `sail`:
+
+```
+d_f    = ε̃(x)_f / ‖ε̃(x)_f‖                    the same unit step along the text guidance
+loss_f = ‖ ε̃(x + d)_f − ε̃(x)_f ‖  +  α · ‖x_f‖     sail_diff
+loss_f = ‖ ε̃(x + d)_f ‖  +  α · ‖x_f‖              sail (official code), unchanged
+```
+
+What still differs from the paper's own equation (`‖s̃(x + δ s̃) − s̃(x)‖² + α‖x‖²`, Section 5.1):
+- **Norms:** the paper squares both terms.
+- **Scores:** the paper uses scores `s̃ = −ε̃/σ_T`. The difference term is the same up to the factor `1/σ_T` (≈ 1 at the
+  first step), but a step along `+s̃` goes along `−ε̃`, while here (and in the code) the step goes along `+ε̃`.
+- **Step length:** the paper writes `δ s̃` without a value for `δ`, and its Algorithm 2 says only "normalize s̃ with
+  δ". Here the step is the code's unit step.
+
+The gradient (exact, two vector-Jacobian products per Adam step, as for `sail`) adds the path through `−ε̃(x)`. It was
+checked against autograd in float32 for both losses: cosine 1.00000, norm ratio 1.00000
+(`outputs/sail_diff_calibration/grad_check.py`).
+
+**Its threshold** (`--sail-diff-thres`; default `α·√(latent size of a frame) + 0.5`, i.e. **3.7 at 256×256, 6.9 at
+512×512**). The new term has its own scale, so it has its own option; `--sail-lr`, `--sail-alpha`, `--sail-steps` and
+`--sail-rounds` are shared with `sail`. `outputs/sail_diff_calibration/` has both sharpness terms at the normal
+starting noise (seed 0, before any step) of 30 duplicated and 30 background prompts per model
+(`calibrate.py`, `start_256.csv`, `start_512.csv`). Highest frame per video, median (90th percentile):
+
+| model | role | `sail` term `‖ε̃(x + d)‖` | `sail_diff` term `‖ε̃(x + d) − ε̃(x)‖` | random unit step instead of `d` |
+|---|---|---|---|---|
+| 256 (first run) | duplicated | 0.55 (1.22) | 0.38 (0.74) | 0.03 |
+| 256 (first run) | background | 0.22 (0.35) | 0.20 (0.33) | 0.03 |
+| 512 (second run) | duplicated | 0.44 (0.73) | 0.38 (0.64) | 0.05 |
+| 512 (second run) | background | 0.39 (0.60) | 0.35 (0.53) | 0.05 |
+
+- **Not rounding:** the term is ten times what a random unit step gives, and in float32 it changes by about 1%
+  (the random step's own value is mostly float16 rounding: 0.006–0.008 in float32).
+- **How well it separates:** at 256 its starting term separates duplicated from background about as well as `sail`'s
+  (0.4: 43% of the duplicated videos and none of the background ones above it). At 512 neither separates well.
+  The two terms correlate only moderately per video (0.49 at 256, 0.52 at 512), so the two losses change different
+  videos.
+- **Why 0.5:** `sail`'s 0.65 changes 23% of the videos (256) and 10% (512); `sail_diff` changes as many at 0.39 and
+  0.59. 0.5 lies between. It is provisional: compare several thresholds (`sail_diff_t<T>`, section 10).
+
+```bash
+python main.py --model outputs/finetune/final sail --sail-loss diff --prompt "..." --height 256 --width 256 --baseline
+```
 
 ### 6a. Per-frame loss: update all frames, or only the frames above the threshold (`frameloss`)
 
@@ -703,7 +751,7 @@ into the same folder stops with an error, so that videos made with different set
 |---|---|---|
 | `--csv` | (required) | the sheet, with columns `index` and `caption` |
 | `--out` | `outputs/batch` | output folder |
-| `--experiments` | `normal,guard,soften,clip,noise,sail` | which experiments to run; also `guard_framemax`, `guard_framepeak`, `noise_above`, `sail_above` |
+| `--experiments` | `normal,guard,soften,clip,noise,sail` | which experiments to run; also `guard_framemax`, `guard_framepeak`, `noise_above`, `sail_above`, `sail_diff`, `sail_diff_above` |
 | `--start`, `--end` | whole sheet | rows to run |
 | `--batch-size` | 1 | prompts generated together in one UNet pass (see below) |
 | `--guard-r`, `--alpha`, `--tau`, `--blocks` | 2.0, 0.3, 0.1, `down,mid` | GUARD settings, as in `guard` (`--guard-r` is `guard`'s `--r`); also used by `guard_framemax` and `guard_framepeak`, whose way of pooling the frames is fixed by their name |
@@ -711,6 +759,7 @@ into the same folder stops with an error, so that videos made with different set
 | `--clip-mode`, `--keep-eot`, `--mask-ratio` | `pad`, off, 0.7 | clip settings, as in `clip` |
 | `--noise-mode`, `--lr`, `--target`, `--max-iters`, `--rho`, `--gamma`, `--adj-iters`, `--cfg-start` | as in `noise` | noise settings, as in `noise` (per-sample adds about 2 min per prompt) |
 | `--sail-thres`, `--sail-lr`, `--sail-alpha`, `--sail-steps`, `--sail-rounds` | as in `sail` | SAIL settings, as in `sail` (adds about 1–2 min per prompt) |
+| `--sail-diff-thres` | 3.7 at 256×256, 6.9 at 512×512 | the threshold of `sail_diff` and `sail_diff_above` (they share the other SAIL settings) |
 | `--r-schedule` | `cosine` | schedule of both `--guard-r` and `--soften-r` |
 
 `--frames`, `--steps`, `--height`, `--width`, `--seed`, `--s` and `--fps` are the same as in the other commands.
@@ -1527,6 +1576,37 @@ and `--methods noise_t0.2,noise_t0.4,...` (the log files under another name, e.g
 and `--save-to outputs/finetune_tradeoff_noise_targets`). SAIL and noise variants can also be given in one
 `--methods` list: each family gets its own `thresholds_*` figure, as their thresholds are on different scales.
 
+**SAIL with the paper's loss** (`sail_diff`, `sail_diff_above`; section 6). Same captions, model, size, batch size and
+shards as the other methods. Its threshold variants are `sail_diff_t<T>` and `sail_diff_above_t<T>` (`T` is
+`--sail-diff-thres`, the whole loss with the Gaussian term, as for `sail_t<T>`); `sail_diff` itself uses the default,
+3.7 at 256×256. A sweep that matches `sail`'s (sharpness term 0.3 to 0.7 on top of the Gaussian term 3.2):
+
+```bash
+X=sail_diff,sail_diff_above                                         # T = 3.7, the default
+T=sail_diff_t3.5,sail_diff_t3.6,sail_diff_t3.9,sail_diff_above_t3.5,sail_diff_above_t3.6,sail_diff_above_t3.9
+for k in 0 1 2 3; do
+  CUDA_VISIBLE_DEVICES=$k nohup python main.py --model outputs/finetune/final batch \
+      --csv outputs/finetune_eval/prompts.csv --out outputs/finetune_eval --experiments $X \
+      --height 256 --width 256 --batch-size 5 --shard $k/4 > outputs/finetune_sail_diff_$k.log 2>&1 &
+done
+# then the same with --experiments $T (logs outputs/finetune_sail_diff_thresholds_$k.log)
+
+python memorization_eval.py metrics --experiments $X               # once all their videos exist; then with $T
+python quality_eval.py metrics --experiments $X                    # then with $T
+for m in ${X//,/ }; do python memorization_eval.py plot --experiment $m; done
+python memorization_eval.py mitigation --original outputs/finetune_eval_original512 \
+    --experiments normal,sail_t3.4,sail_above_t3.4,$X --save-to outputs/finetune_mitigation_sail_diff
+python method_comparison.py --original outputs/finetune_eval_original512 --save-to outputs/finetune_tradeoff_sail_diff \
+    --methods sail_t3.4,sail_t3.5,sail_t3.7,sail_t3.9,sail_above_t3.4,sail_above_t3.5,sail_above_t3.7,sail_above_t3.9,$X,$T
+python loss_histogram.py --out outputs/finetune_eval                # now with a panel for sail_diff
+```
+
+`sail_diff` and its threshold variants get their own color in the spider plots and their own threshold figures,
+`thresholds_sail_diff_threshold` and `thresholds_sail_diff_mean`, since their thresholds are on another scale than
+`sail`'s. The `--methods` list above draws `sail_diff` (3.7) as a method of its own, not as a point of the sweep; to have
+it there, link it as `sail_diff_t3.7` (as for `sail_t3.4` above, with `for m in sail_diff sail_diff_above` and `_t3.7`)
+and name it so in the lists.
+
 **Histograms of the starting loss** (`loss_histogram.py`). Where the memorized and the background videos lie on the
 loss that the threshold is compared with: the loss of the normal initial noise before any step, its highest frame
 (`--reduce mean` for the mean over the frames), one panel for noise and one for SAIL. The double plots
@@ -1957,6 +2037,32 @@ Noise and SAIL backpropagate through the UNet at 512×512 at every optimizer ste
 other methods: use the time per video of the batch-size test to plan how many sweep values to run.
 `mitigation_summary.csv` has every role per source as well.
 
+**SAIL with the paper's loss at 512×512** (`sail_diff`, section 6). Its threshold follows the same rule as the other
+two (step 9): `sail_diff_t100` changes no noise but logs every video's starting loss, and `loss_histogram.py` then has
+a `sail_diff` column. Its default, 6.9, is close to what this rule gave on the 30 background prompts of the
+calibration (90th percentile of the sharpness term 0.53, so 6.93), so `sail_diff_t6.9` is a reasonable first value:
+
+```bash
+for k in 0 1 2 3; do     # optional, about the cost of normal: the starting losses
+  CUDA_VISIBLE_DEVICES=$k nohup python main.py --model $M batch --csv $E/prompts.csv --out $E --experiments sail_diff_t100 \
+      --height 512 --width 512 --batch-size $B --shard $k/4 > ${E}_calibration_sail_diff_$k.log 2>&1 &
+done
+python loss_histogram.py --out $E
+python -c "import pandas as pd; d = pd.read_csv('$E/plots_loss/loss_histogram_max.csv'); \
+print(d.groupby('role')['sail_diff'].quantile([.5, .8, .9, .95, 1]).unstack(0).round(3))"
+
+D=sail_diff_t6.9,sail_diff_above_t6.9    # or the thresholds of the rule
+for k in 0 1 2 3; do
+  CUDA_VISIBLE_DEVICES=$k nohup python main.py --model $M batch --csv $E/prompts.csv --out $E --experiments $D \
+      --height 512 --width 512 --batch-size $B --shard $k/4 > ${E}_sail_diff_$k.log 2>&1 &
+done
+python memorization_eval.py --out $E metrics --experiments $D
+python quality_eval.py --out $E metrics --experiments $D
+python method_comparison.py --out $E --methods sail_t6.8,sail_above_t6.8,$D --save-to outputs/finetune_v2_512_tradeoff_sail_diff
+```
+
+`sail_diff_t100`, like `sail_t100`, is a copy of `normal`: leave it out of every list of methods.
+
 **11. Quality and the comparison of all the methods** (as steps 8–9), with the FVD reference of the second run: the 2248
 real videos of `fvd_reference.csv`, none of them trained on. `reference` refuses a sheet with OpenVid-1k or UCF-101
 videos without `--reference-table`, since its other reference (background clips of `--table`) was trained on.
@@ -2035,8 +2141,8 @@ saves in its `--out` folder:
 | `method_comparison.py` | all the methods on memorization and quality together (section 10, step 9): spider plots, trade-off plots, a summary scatter, content against motion, and a scorecard |
 | `loss_histogram.py` | histograms of the starting loss of noise and SAIL, memorized against background, and GSSCD / OFS-3 / OFS-3 NMF against that loss (section 10, step 7) |
 | `webvid.py` | WebVid-10M: metadata, video download, I3D features, duplication ranking, the prompt sheet and GSSCD of generated videos (section 8) |
-| `main.py` | command line (`generate`, `attention`, `guard`, `soften`, `clip`, `noise`, `sail`, `batch`, `compare`); `experiment()` builds the normal / guard / soften / clip / noise / sail setup that all commands share |
-| `sampler.py` | loads AnimateDiff and runs the denoising loop for one prompt or a batch of prompts: normal CFG (2 streams) or GUARD / soften with repulsion (3 streams); `embed_prompts` builds the text embeddings, including the `clip` mitigation; `adjust_noise` is the `noise` experiment, `sail` the `sail` experiment, `guidance_vjp` the memory-saving gradient both use; `checkpointed_blocks` / `checkpointed_layers` recompute the UNet's blocks / layers in the backward pass (sampling / fine-tuning) |
+| `main.py` | command line (`generate`, `attention`, `guard`, `soften`, `clip`, `noise`, `sail`, `batch`, `compare`); `experiment()` builds the normal / guard / soften / clip / noise / sail setup that all commands share (`SAIL_EXPERIMENTS`: which SAIL loss each SAIL experiment uses) |
+| `sampler.py` | loads AnimateDiff and runs the denoising loop for one prompt or a batch of prompts: normal CFG (2 streams) or GUARD / soften with repulsion (3 streams); `embed_prompts` builds the text embeddings, including the `clip` mitigation; `adjust_noise` is the `noise` experiment, `sail` the `sail` and `sail_diff` experiments (`ctrl.sail_loss`), `guidance_vjp` the memory-saving gradient both use; `checkpointed_blocks` / `checkpointed_layers` recompute the UNet's blocks / layers in the backward pass (sampling / fine-tuning) |
 | `attention.py` | the attention processor put in every layer: `spike_scores` / `find_spikes` (detector), `Processor.attenuated` (GUARD, with the spikes per frame or over the frames of a video), `Processor.softened` (temperature), `Processor.recorded` (stores maps for plots), `select_layers` (layer choice for `soften`) |
 | `plots.py` | all figures and the text summaries; `memorization_signals` / `plot_memorization_signals` for section 9 |
 

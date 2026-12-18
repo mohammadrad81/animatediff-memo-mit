@@ -219,22 +219,35 @@ def adjust_noise(pipe, x, t, e_null, e_prompt, ctrl):
     return x.to(pipe.unet.dtype)
 
 
+# SAIL's two losses (see sail): the sharpness term the default threshold allows on top of the Gaussian term of N(0, I)
+# noise, and the name of the loss in the logs. "diff": 0.5 from outputs/sail_diff_calibration (2026-12-18): the
+# sharpness terms at the normal starting noise of 30 duplicated + 30 background prompts per model. "code" at 0.65
+# changes 23% of the videos at 256x256 and 10% at 512x512; "diff" changes as many at 0.39 and 0.59. 0.5 lies between.
+SAIL_SHARPNESS = {"code": 0.65, "diff": 0.5}
+SAIL_LOSS_NAME = {"code": "||eps~(x + d)|| + alpha ||x||", "diff": "||eps~(x + d) - eps~(x)|| + alpha ||x||"}
+
+
 def sail(pipe, x, t, e_null, e_prompt, ctrl, seed):
     """SAIL (Jeon, Kim & No, ICML 2025): choose an initial noise x_T where the conditional density is not sharp.
-    Sharpness ||H~ s~|| is approximated by a finite difference along the guidance direction; as in the official
-    code (local_model/pipe.py), per frame here (each frame is like one SD image):
-        loss_f = || eps~(x + d_f) ||_f + alpha * ||x_f||        d_f = eps~(x)_f / ||eps~(x)_f||   (unit step)
+    Sharpness ||H~ s~|| is approximated by a finite difference along the guidance direction, per frame here (each
+    frame is like one SD image), with d_f = eps~(x)_f / ||eps~(x)_f|| (unit step). ctrl.sail_loss picks the loss:
+      "code" (experiment sail, the official code, local_model/pipe.py):
+          loss_f = || eps~(x + d)_f || + alpha * ||x_f||
+      "diff" (experiment sail_diff, the paper's finite difference with plain, not squared, norms):
+          loss_f = || eps~(x + d)_f - eps~(x)_f || + alpha * ||x_f||
     x is optimized with Adam (lr 0.05) for at most sail_steps steps, until every frame has loss_f <= sail_thres.
     If that fails, a new noise (seed + 1, + 2, ...) is tried, at most sail_rounds times (the official code also
     restarts with new seeds); the noise with the lowest loss is kept. Round 0 starts from the normal noise.
-    sail_thres None: alpha * sqrt(latent size of a frame) + 0.65, i.e. the Gaussian term of N(0, I) noise plus a
-    sharpness term of 0.65 (7.05 at 512x512, 3.85 at 256x256); a fixed number would depend on the resolution.
+    sail_thres None: alpha * sqrt(latent size of a frame) + SAIL_SHARPNESS[ctrl.sail_loss], i.e. the Gaussian term
+    of N(0, I) noise plus a sharpness term ("code": 0.65, so 7.05 at 512x512 and 3.85 at 256x256; "diff": 0.5, so
+    6.9 and 3.7); a fixed number would depend on the resolution.
     ctrl.update_frames "all": every Adam step changes all frames; "above": a step changes only the frames whose loss
     is still above the threshold (the loss is the same sum over all frames, see masked_step).
     ctrl.sail_log gets one dict per video; its "trace" has every frame's loss at every step of every round."""
     thres = ctrl.sail_thres
     if thres is None:
-        thres = ctrl.sail_alpha * (x[:, :, 0].numel() / x.shape[0]) ** 0.5 + 0.65
+        thres = ctrl.sail_alpha * (x[:, :, 0].numel() / x.shape[0]) ** 0.5 + SAIL_SHARPNESS[ctrl.sail_loss]
+    diff = ctrl.sail_loss == "diff"
     videos = []
     for v in range(x.shape[0]):
         en, ep = e_null[v:v + 1], e_prompt[v:v + 1]
@@ -252,9 +265,11 @@ def sail(pipe, x, t, e_null, e_prompt, ctrl, seed):
                 z = lat.detach()
                 d = eps(z)
                 n = frame_norm(d)
-                y = z + d / per_frame(n)                       # one unit step along the guidance direction
+                dh = d / per_frame(n)
+                y = z + dh                                     # one unit step along the guidance direction
                 dy = eps(y)
-                ny = frame_norm(dy)
+                term = dy - d if diff else dy                   # "diff": eps~(x + d) - eps~(x); "code": eps~(x + d)
+                ny = frame_norm(term)                          # sharpness term per frame
                 loss = ny + ctrl.sail_alpha * frame_norm(z)    # [1, frames]
                 first = ny[0].tolist() if first is None else first
                 trace[-1]["loss"].append(loss[0].tolist())
@@ -263,23 +278,25 @@ def sail(pipe, x, t, e_null, e_prompt, ctrl, seed):
                     best = (loss.max().item(), z.clone(), r, step, loss[0].tolist(), ny[0].tolist(), frame_norm(z)[0].tolist())
                 if loss.max() <= thres or step == ctrl.sail_steps:
                     break
-                # Exact gradient of sum_f loss_f. Through y: u = J(y)^T dy/|dy|. Through the direction
-                # d/|d|: J(z)^T w, with w = (u - d^ <d^, u>) / |d| per frame. Gaussian term: alpha * z / |z|.
-                u = guidance_vjp(pipe, y, t, en, ep, dy / per_frame(ny))
-                dh = d / per_frame(n)
+                # Exact gradient of sum_f loss_f, with v = term / |term| per frame. Through y: u = J(y)^T v. Through the
+                # direction d/|d|: J(z)^T w, with w = (u - d^ <d^, u>) / |d| per frame. "diff" also has the path
+                # through -eps~(x): -J(z)^T v. Gaussian term: alpha * z / |z|. Both J(z)^T terms in one pass.
+                v = term / per_frame(ny)
+                u = guidance_vjp(pipe, y, t, en, ep, v)
                 w = (u - dh * per_frame((dh * u).transpose(1, 2).flatten(2).sum(-1))) / per_frame(n)
                 update = loss > thres if ctrl.update_frames == "above" else None
                 trace[-1]["updated"].append(update[0].tolist() if update is not None else [True] * loss.shape[1])
-                masked_step(optim, lat, u + guidance_vjp(pipe, z, t, en, ep, w)
+                masked_step(optim, lat, u + guidance_vjp(pipe, z, t, en, ep, w - v if diff else w)
                             + ctrl.sail_alpha * z / per_frame(frame_norm(z)), update)
-            print(f"SAIL round {r} (seed {seed + r}, {ctrl.update_frames} frames): max loss over frames {loss.max():.3f} after {step} steps "
+            print(f"SAIL{' (diff)' if diff else ''} round {r} (seed {seed + r}, {ctrl.update_frames} frames): max loss over frames {loss.max():.3f} after {step} steps "
                   f"(threshold {thres:.2f})")
             if loss.max() <= thres:
                 break
-        ctrl.sail_log.append({"method": "sail", "update_frames": ctrl.update_frames, "loss": best[0], "threshold": thres,
+        ctrl.sail_log.append({"method": "sail", "sail_loss": ctrl.sail_loss, "update_frames": ctrl.update_frames,
+                              "loss": best[0], "threshold": thres,
                               "round": best[2], "seed": seed + best[2], "steps": best[3], "reached": best[0] <= thres,
                               "frame_loss": best[4], "frame_sharpness_before": first, "frame_sharpness": best[5],
-                              "frame_x_norm": best[6], "loss_name": "||eps~(x + d)|| + alpha ||x||",
+                              "frame_x_norm": best[6], "loss_name": SAIL_LOSS_NAME[ctrl.sail_loss],
                               "frame_updates": sum(sum(map(sum, rd["updated"])) for rd in trace), "trace": trace})
         videos.append(best[1])
     return torch.cat(videos).to(pipe.unet.dtype)

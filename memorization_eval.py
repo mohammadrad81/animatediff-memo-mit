@@ -183,7 +183,9 @@ EXPERIMENTS = {"normal": "No mitigation", "guard": "GUARD", "soften": "Softened 
                # GUARD with the spikes found on the max over the frames: attenuated in all frames / the peak frame only
                "guard_framemax": "GUARD (max over frames)", "guard_framepeak": "GUARD (peak frame)",
                # the same methods, but each optimizer step changes only the frames still above the threshold
-               "noise_above": "Noise (above)", "sail_above": "SAIL (above)"}
+               "noise_above": "Noise (above)", "sail_above": "SAIL (above)",
+               # SAIL with the paper's loss ||eps~(x + d) - eps~(x)|| + alpha ||x|| instead of the official code's
+               "sail_diff": "SAIL (paper loss)", "sail_diff_above": "SAIL (paper loss, above)"}
 DEFAULT_EXPERIMENTS = "normal,guard,soften,clip,noise,sail"  # the _above variants only when asked for
 
 
@@ -196,8 +198,8 @@ def result_file(folder, name, experiment="normal"):
 
 # Threshold variants of `main.py batch` (same rule as main.py's THRESHOLD_VARIANT): sail_t3.7 / sail_above_t3.7 are
 # SAIL / SAIL (above) with --sail-thres 3.7, in <out>/sail_t3.7/; noise_t0.5 / noise_above_t0.5 the initial-noise
-# adjustment with --target 0.5.
-THRESHOLD_VARIANT = re.compile(r"^(noise|noise_above|sail|sail_above)_t(\d+(?:\.\d+)?)$")
+# adjustment with --target 0.5; sail_diff_t<T> / sail_diff_above_t<T> SAIL with the paper's loss and --sail-diff-thres T.
+THRESHOLD_VARIANT = re.compile(r"^(noise|noise_above|sail|sail_above|sail_diff|sail_diff_above)_t(\d+(?:\.\d+)?)$")
 
 
 def threshold_variant(name):
@@ -222,7 +224,8 @@ def experiment_label(name):
 def experiment_type(name):
     if not is_experiment(name):
         raise argparse.ArgumentTypeError(f"unknown experiment {name}: use any of {','.join(EXPERIMENTS)}, "
-                                         "noise_t<target>, noise_above_t<target>, sail_t<threshold> or sail_above_t<threshold>")
+                                         "noise_t<target>, noise_above_t<target>, sail_t<threshold>, sail_above_t<threshold>, "
+                                         "sail_diff_t<threshold> or sail_diff_above_t<threshold>")
     return name
 
 
@@ -231,7 +234,8 @@ def experiment_list(text):
     unknown = [e for e in experiments if not is_experiment(e)]
     if unknown:
         raise SystemExit(f"unknown experiment {', '.join(sorted(unknown))}: use any of {','.join(EXPERIMENTS)}, "
-                         "noise_t<target>, noise_above_t<target>, sail_t<threshold> or sail_above_t<threshold>")
+                         "noise_t<target>, noise_above_t<target>, sail_t<threshold>, sail_above_t<threshold>, sail_diff_t<threshold> or "
+                         "sail_diff_above_t<threshold>")
     return experiments
 
 

@@ -111,7 +111,8 @@ def selected_methods(args):
     unknown = [m for m in methods if not is_experiment(m)]
     if unknown:
         raise SystemExit(f"--methods: unknown {', '.join(unknown)}; use any of {','.join(available)}, "
-                         "noise_t<target>, noise_above_t<target>, sail_t<threshold> or sail_above_t<threshold>")
+                         "noise_t<target>, noise_above_t<target>, sail_t<threshold>, sail_above_t<threshold>, sail_diff_t<threshold> or "
+                         "sail_diff_above_t<threshold>")
     if not methods:
         raise SystemExit("--methods: give at least one mitigation method")
     return methods
@@ -471,9 +472,16 @@ def plot_radar_grid(values, names, labels, measure, scaling, plt):
     return fig
 
 
+# Methods whose name starts with another method's but which are no variant of it: sail_diff has another loss than sail.
+OWN_FAMILY = {"sail_diff"}
+
+
 def family_of(name):
     """The method a variant belongs to: the longest leading part of the name, cut at "_", that is an experiment of its
-    own (noise_above -> noise, sail_above -> sail); a method that is no variant is its own family."""
+    own (noise_above -> noise, sail_above -> sail, sail_diff_above -> sail_diff); a method that is no variant is its
+    own family."""
+    if name in OWN_FAMILY:
+        return name
     parts = name.split("_")
     for end in range(len(parts) - 1, 0, -1):
         if "_".join(parts[:end]) in EXPERIMENTS:
@@ -612,6 +620,8 @@ def plot_tradeoff_grid(raw, intervals, note_ci, names, columns, metrics, trainin
 # The threshold variants drawn together in one figure: SAIL's threshold and the noise target are on different scales.
 THRESHOLD_FAMILIES = {
     "sail": (("sail", "sail_above"), "SAIL threshold T (higher = stops earlier = weaker)", "SAIL thresholds"),
+    "sail_diff": (("sail_diff", "sail_diff_above"), "SAIL (paper loss) threshold T (higher = stops earlier = weaker)",
+                  "SAIL (paper loss) thresholds"),
     "noise": (("noise", "noise_above"), "Noise threshold T (higher = stops earlier = weaker)", "Noise thresholds"),
 }
 
